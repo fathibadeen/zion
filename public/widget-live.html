@@ -1,0 +1,53 @@
+<!doctype html>
+<html dir="rtl" lang="ar">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Sawti — مكالمة صوتية حية</title>
+  <meta name="robots" content="noindex">
+  <style>
+    :root { color-scheme: dark; }
+    * { box-sizing: border-box; }
+    body { margin: 0; min-height: 100vh; background: radial-gradient(1200px 600px at 70% -10%, #0f2a3d 0%, #081422 55%, #050b14 100%); font-family: 'Segoe UI', system-ui, -apple-system, sans-serif; display: flex; flex-direction: column; align-items: center; justify-content: center; padding: 24px; }
+    .wrap { width: 100%; max-width: 460px; }
+    .head { text-align: center; margin-bottom: 14px; }
+    .logo { display: inline-flex; align-items: center; gap: 8px; font-weight: 800; font-size: 20px; color: #2dd4bf; letter-spacing: .5px; }
+    .logo span { color: #e2e8f0; font-weight: 600; }
+    .sub { color: #94a3b8; font-size: 12.5px; margin-top: 4px; line-height: 1.7; }
+    .box { position: relative; min-height: 520px; border-radius: 18px; border: 1px solid rgba(45, 212, 191, .18); background: rgba(8, 20, 34, .72); backdrop-filter: blur(8px); box-shadow: 0 24px 70px -30px rgba(0, 0, 0, .8); display: flex; align-items: center; justify-content: center; }
+    .err { color: #f87171; font-size: 13px; text-align: center; padding: 30px 22px; line-height: 2; }
+    .foot { margin-top: 14px; text-align: center; color: #64748b; font-size: 10.5px; line-height: 1.8; }
+    .foot a { color: #2dd4bf; text-decoration: none; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <div class="head">
+      <div class="logo">SAWTI<span> · مكالمة صوتية حية</span></div>
+      <p class="sub">تحدّث مباشرة مع الوكيل الصوتي — بلا تسجيل، وبنفس محرك الصوت الحقيقي.</p>
+    </div>
+    <div class="box" id="host">
+      <p class="err" id="msg" style="display:none"></p>
+    </div>
+    <p class="foot">مدعوم بـ <a href="/">Sawti Voice Platform</a> — تعمل هذه الصفحة من أي مكان عبر رابط يحمل رمز الويدجت.</p>
+  </div>
+  <script>
+    (function () {
+      var token = new URLSearchParams(window.location.search).get('token');
+      var msg = document.getElementById('msg');
+      if (!token) {
+        msg.style.display = 'block';
+        msg.textContent = 'الرابط ناقص: أضف ?token=رمز_الويدجت — يمكنك نسخ الرابط الكامل من صفحة «ويدجت الموقع» في لوحة التحكم.';
+        return;
+      }
+      // تحميل الويدجت بنفس طريقة تضمين مواقع العملاء، مع التوكن من الرابط
+      var s = document.createElement('script');
+      s.src = '/widget.js?token=' + encodeURIComponent(token);
+      s.setAttribute('data-token', token);
+      s.defer = true;
+      s.onerror = function () { msg.style.display = 'block'; msg.textContent = 'تعذر تحميل مكوّن المكالمة — تحقق من الاتصال.'; };
+      document.getElementById('host').appendChild(s);
+    })();
+  </script>
+</body>
+</html>

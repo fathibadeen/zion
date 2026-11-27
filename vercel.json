@@ -1,0 +1,18 @@
+{
+  "rewrites": [
+    {
+      "source": "/((?!api/).*)",
+      "destination": "/index.html"
+    }
+  ],
+  "crons": [
+    {
+      "path": "/api/integrations/tick",
+      "schedule": "*/15 * * * *"
+    },
+    {
+      "path": "/api/booking/reminders",
+      "schedule": "*/15 * * * *"
+    }
+  ]
+}

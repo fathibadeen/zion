@@ -1,0 +1,614 @@
+/* ============================================================
+   SAWTI — Website Call Widget (v4: UI/UX & Performance Recovery)
+   هوية Zion · طابع سعودي · مستوى منصات الاتصالات العالمية
+   ------------------------------------------------------------
+   • تجربة مكالمة هاتفية حقيقية: Connecting → Connected → أزرار موحدة
+   • ميكروفون مستمر (لا Push-to-Talk) + كتم + إنهاء — كلها في شريط واحد
+   • حماية من الجلسات المزدوجة + إدارة MediaTracks + cleanup كامل
+   • إعادة اتصال عند الفشل + مؤقت حي + حالات كتابة/استماع/تفكير
+   • يعمل عبر نفس محرك المنصة (/api/widget/public) — لا تغيير في APIs
+   ============================================================ */
+(function () {
+  'use strict';
+
+  var script = document.currentScript || (function () { var s = document.getElementsByTagName('script'); return s[s.length - 1]; })();
+  // التوكن من data-token (التضمين) أو ?token= (الرابط المباشر القابل للمشاركة)
+  var __urlToken = new URLSearchParams(window.location.search).get('token');
+  var token = __urlToken || (script && script.getAttribute('data-token'));
+  if (!token) { console.error('[sawti-widget] data-token أو ?token= مطلوب'); return; }
+
+  var BASE = (script.src || '').replace(/\/widget\.js.*$/, '') || '';
+  var strings = {
+    title: 'مكالمة زيونة', connecting: 'جارٍ الاتصال…', connected: 'متصل',
+    listening: 'أستمع إليك…', thinking: 'يفكر في رد…', speaking: 'يتحدث…',
+    ready: 'اضغط للاتصال', end: 'إنهاء', ended: 'انتهت المكالمة',
+    mute: 'كتم', unmute: 'إلغاء الكتم', close: 'إغلاق',
+    welcome: 'مرحباً! أنا وكيلك الزيون — تحدث مباشرة.',
+    error: 'تعذر الاتصال', retry: 'إعادة المحاولة',
+    locked: 'المتصفح منع الميكروفون — اسمح بالوصول',
+    offline: 'انقطع الاتصال — أعد المحاولة',
+  };
+
+  /* ================= حالة موحدة (single source of truth) ================= */
+  var state = {
+    callId: null, phase: 'closed', busy: false, speaking: false, muted: false, ended: false,
+    audioEl: null, mediaStream: null, recognition: null, recognitionActive: false,
+    startedAt: 0, timerId: null, reconnectAttempts: 0,
+  };
+
+  /* ================= CSS — مضغوط ومتوازن ================= */
+  var css = document.createElement('style');
+  css.textContent = [
+    '.sw{position:fixed;bottom:16px;left:16px;z-index:2147483000;font-family:"IBM Plex Sans Arabic",system-ui,sans-serif;direction:rtl;--bg:#0C1220;--sf:#141F35;--sf2:#18253F;--ln:#24334F;--tx:#EEF2FA;--tx2:#B4C2D8;--pr:#2ED3A5;--ac:#38C9E8;--ok:#2ED3A5;--wn:#E0B45C;--dg:#E07C7C}',
+    '.sw *{box-sizing:border-box;margin:0;padding:0}',
+    // زر التشغيل
+    '.sw-btn{width:54px;height:54px;border-radius:50%;background:linear-gradient(135deg,var(--pr),var(--ac));border:none;cursor:pointer;box-shadow:0 6px 16px rgba(46,211,165,.35);display:flex;align-items:center;justify-content:center;transition:transform .18s,box-shadow .18s}',
+    '.sw-btn:hover{transform:scale(1.05);box-shadow:0 8px 22px rgba(46,211,165,.45)}',
+    '.sw-btn svg{width:22px;height:22px;fill:#06121F}',
+    '.sw-btn.on{animation:swpulse 1.8s infinite}',
+    '@keyframes swpulse{0%,100%{box-shadow:0 0 0 0 rgba(46,211,165,.4)}50%{box-shadow:0 0 0 12px rgba(46,211,165,0)}}',
+    // اللوحة
+    '.sw-panel{position:absolute;bottom:66px;left:0;width:min(360px,calc(100vw - 24px));background:var(--sf);border:1px solid var(--ln);border-radius:16px;box-shadow:0 14px 40px rgba(0,0,0,.4);overflow:hidden;opacity:0;transform:translateY(10px) scale(.98);transition:opacity .2s,transform .2s;pointer-events:none;display:flex;flex-direction:column;max-height:min(520px,calc(100vh - 100px))}',
+    '.sw-panel.open{opacity:1;transform:none;pointer-events:auto}',
+    // الرأس — هوية الوكيل
+    '.sw-head{position:relative;display:flex;align-items:center;gap:10px;padding:12px 38px 12px 14px;background:var(--sf2);border-bottom:1px solid var(--ln);min-height:60px}',
+    '.sw-close{position:absolute;top:8px;inset-inline-start:8px;width:24px;height:24px;border-radius:7px;border:none;background:transparent;color:var(--tx2);cursor:pointer;display:flex;align-items:center;justify-content:center;transition:background .15s,color .15s}',
+    '.sw-close:hover{background:var(--ln);color:var(--tx)}',
+    '.sw-close svg{width:13px;height:13px}',
+    '.sw-av .sw-dot{position:absolute;bottom:-1px;inset-inline-end:-1px;width:9px;height:9px;border:2px solid var(--sf2);border-radius:50%;background:var(--tx2);transition:background .2s}',
+    '.sw-av .sw-dot.on{background:var(--ok);animation:swblink 1.8s infinite}',
+    '@keyframes swblink{50%{opacity:.4}}',
+    '.sw-name{color:var(--tx);font-size:13px;font-weight:600;line-height:1.2}',
+    '.sw-sub{color:var(--tx2);font-size:10px;line-height:1.3}',
+    // منطقة المكالمة (تظهر عند الاتصال)
+    '.sw-call{display:none;flex-direction:column;align-items:center;padding:14px 16px 10px;background:linear-gradient(180deg,rgba(46,211,165,.04),transparent);border-bottom:1px solid var(--ln)}',
+    '.sw-call.on{display:flex}',
+    '.sw-timer{font-family:"IBM Plex Mono",monospace;font-size:20px;font-weight:600;color:var(--tx);letter-spacing:1px;line-height:1;margin:2px 0}',
+    '.sw-phase{color:var(--pr);font-size:10.5px;font-weight:500;line-height:1.4}',
+    '.sw-wave{display:flex;align-items:center;justify-content:center;gap:2px;height:28px;margin-top:8px}',
+    '.sw-wave span{width:2px;height:4px;border-radius:1px;background:linear-gradient(to top,rgba(46,211,165,.3),var(--pr));transition:height .25s}',
+    '.sw-wave.on span{animation:swv 1s infinite}',
+    '@keyframes swv{0%,100%{height:4px}50%{height:18px}}',
+    // المحادثة
+    '.sw-body{flex:1;overflow-y:auto;padding:10px 12px;display:flex;flex-direction:column;gap:7px;min-height:120px;max-height:220px;scrollbar-width:thin;scrollbar-color:var(--ln) transparent}',
+    '.sw-body::-webkit-scrollbar{width:4px}',
+    '.sw-body::-webkit-scrollbar-thumb{background:var(--ln);border-radius:4px}',
+    '.sw-msg{max-width:88%;padding:7px 11px;border-radius:12px;font-size:12.5px;line-height:1.65;color:var(--tx)}',
+    '.sw-msg.agent{background:rgba(46,211,165,.13);border:1px solid rgba(46,211,165,.28);border-start-start-radius:4px;align-self:flex-start}',
+    '.sw-msg.user{background:rgba(124,143,232,.14);border:1px solid rgba(124,143,232,.28);border-start-end-radius:4px;align-self:flex-end}',
+    '.sw-msg.sys{align-self:center;color:var(--tx2);font-size:10px;background:none;border:none;padding:2px}',
+    // مؤشر الكتابة/التفكير
+    '.sw-typing{display:none;align-self:flex-start;gap:3px;padding:8px 12px;border-radius:12px;border-start-start-radius:4px;background:rgba(46,211,165,.1);border:1px solid rgba(46,211,165,.22)}',
+    '.sw-typing.on{display:flex}',
+    '.sw-typing i{width:4px;height:4px;border-radius:50%;background:var(--pr);animation:swt 1.2s infinite}',
+    '.sw-typing i:nth-child(2){animation-delay:.15s}',
+    '.sw-typing i:nth-child(3){animation-delay:.3s}',
+    '@keyframes swt{0%,60%,100%{opacity:.3;transform:translateY(0)}30%{opacity:1;transform:translateY(-3px)}}',
+    // شريط التحكم الموحد
+    '.sw-ctrl{display:flex;align-items:center;gap:6px;padding:10px 12px;background:var(--sf2);border-top:1px solid var(--ln)}',
+    '.sw-input{flex:1;height:38px;border:1px solid var(--ln);border-radius:10px;background:var(--bg);color:var(--tx);font-size:12px;padding:0 11px;outline:none;font-family:inherit;transition:border-color .18s;min-width:0}',
+    '.sw-input:focus{border-color:rgba(46,211,165,.5)}',
+    '.sw-input::placeholder{color:#64748b}',
+    '.sw-mic{width:38px;height:38px;border-radius:50%;border:1px solid rgba(46,211,165,.35);background:rgba(46,211,165,.1);cursor:pointer;display:flex;align-items:center;justify-content:center;transition:all .18s;flex-shrink:0}',
+    '.sw-mic svg{width:15px;height:15px;fill:var(--pr)}',
+    '.sw-mic.on{border-color:rgba(46,211,165,.6);background:rgba(46,211,165,.18);animation:swpulse 1.6s infinite}',
+    '.sw-mic.off{border-color:rgba(224,180,92,.4);background:rgba(224,180,92,.1)}',
+    '.sw-mic.off svg{fill:var(--wn)}',
+    '.sw-mute{width:38px;height:38px;border-radius:50%;border:1px solid var(--ln);background:var(--bg);cursor:pointer;display:flex;align-items:center;justify-content:center;transition:all .18s;flex-shrink:0}',
+    '.sw-mute svg{width:15px;height:15px;fill:var(--tx2)}',
+    '.sw-mute.on{border-color:rgba(224,180,92,.45);background:rgba(224,180,92,.12)}',
+    '.sw-mute.on svg{fill:var(--wn)}',
+    '.sw-end{width:42px;height:42px;border-radius:50%;border:none;background:var(--dg);cursor:pointer;display:flex;align-items:center;justify-content:center;box-shadow:0 3px 10px rgba(224,124,124,.3);transition:transform .18s;flex-shrink:0}',
+    '.sw-end:hover{transform:scale(1.06)}',
+    '.sw-end svg{width:16px;height:16px;fill:#fff}',
+    // حالة الاتصال الحر (قبل البدء)
+    '.sw-start{display:flex;flex-direction:column;align-items:center;justify-content:center;gap:10px;padding:28px 16px;flex:1;min-height:180px}',
+    '.sw-start-btn{height:48px;border-radius:12px;border:none;background:linear-gradient(135deg,var(--pr),var(--ac));color:#06121F;font-size:14px;font-weight:600;cursor:pointer;padding:0 28px;display:flex;align-items:center;gap:8px;font-family:inherit;transition:transform .18s,box-shadow .18s;box-shadow:0 6px 18px rgba(46,211,165,.35)}',
+    '.sw-start-btn:hover{transform:scale(1.03);box-shadow:0 8px 24px rgba(46,211,165,.45)}',
+    '.sw-start-btn svg{width:18px;height:18px;fill:#06121F}',
+    '.sw-start-hint{color:var(--tx2);font-size:11px;text-align:center;line-height:1.6;max-width:240px}',
+    // شريط الخطأ
+    '.sw-err{display:none;align-items:center;gap:8px;padding:8px 12px;background:rgba(224,124,124,.1);border-top:1px solid rgba(224,124,124,.25);color:var(--dg);font-size:11px}',
+    '.sw-err.on{display:flex}',
+    '.sw-credit{display:block;text-align:center;padding:5px;font-size:8.5px;color:#64748b;text-decoration:none;border-top:1px solid var(--ln)}',
+    // توحيد عرض الوكيل — صورة رمزية بحرف الاسم (كما في التطبيق)
+    '.sw-av{position:relative;width:40px;height:40px;border-radius:50%;background:linear-gradient(135deg,var(--pr),var(--ac));display:flex;align-items:center;justify-content:center;flex-shrink:0}',
+    '.sw-av-txt{color:#06121F;font-size:15px;font-weight:700}',
+    '.sw-msg-row{display:flex;gap:7px;align-items:flex-start;width:100%}',
+    '.sw-msg-row.user{flex-direction:row-reverse}',
+    '.sw-msg-av{width:22px;height:22px;border-radius:50%;background:linear-gradient(135deg,var(--pr),var(--ac));color:#06121F;font-size:10.5px;font-weight:700;display:flex;align-items:center;justify-content:center;flex-shrink:0;margin-top:2px}',
+    '.sw-msg-name{font-size:9.5px;font-weight:600;color:var(--tx2);margin-bottom:2px}',
+  ].join('');
+  document.head.appendChild(css);
+
+  /* ================= DOM ================= */
+  var root = document.createElement('div');
+  root.className = 'sw';
+  root.innerHTML =
+    '<button class="sw-btn" aria-label="' + strings.title + '">' +
+    '<svg viewBox="0 0 24 24"><path d="M6.62 10.79a15.05 15.05 0 0 0 6.59 6.59l2.2-2.2a1 1 0 0 1 1.02-.24 11.36 11.36 0 0 0 3.57.57 1 1 0 0 1 1 1V20a1 1 0 0 1-1 1A17 17 0 0 1 3 4a1 1 0 0 1 1-1h3.5a1 1 0 0 1 1 1 11.36 11.36 0 0 0 .57 3.57 1 1 0 0 1-.25 1.02z"/></svg></button>' +
+    '<div class="sw-panel">' +
+    // الرأس
+    '<div class="sw-head">' +
+    '<button class="sw-close" aria-label="' + strings.close + '" title="' + strings.close + '"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><path d="M18 6 6 18M6 6l12 12"/></svg></button>' +
+    '<div class="sw-av"><span class="sw-av-txt" id="sw-av-txt">و</span><span class="sw-dot" id="sw-dot"></span></div>' +
+    '<div><div class="sw-name" id="sw-name">وكيل زيون</div><div class="sw-sub" id="sw-sub">جاهز للخدمة</div></div>' +
+    '</div>' +
+    // منطقة المكالمة
+    '<div class="sw-call" id="sw-call">' +
+    '<div class="sw-timer" id="sw-timer">00:00</div>' +
+    '<div class="sw-phase" id="sw-phase">' + strings.connected + '</div>' +
+    '<div class="sw-wave" id="sw-wave">' + Array(20).fill(0).map(function (_, i) { return '<span style="animation-delay:' + (i % 6) * 0.12 + 's"></span>'; }).join('') + '</div>' +
+    '</div>' +
+    // المحادثة
+    '<div class="sw-body" id="sw-body"></div>' +
+    '<div class="sw-typing" id="sw-typing"><i></i><i></i><i></i></div>' +
+    // شريط التحكم الموحد
+    '<div class="sw-ctrl" id="sw-ctrl" style="display:none">' +
+    '<input class="sw-input" id="sw-input" placeholder="اكتب رسالتك…" />' +
+    '<button class="sw-mic" id="sw-mic" aria-label="تحدث" title="تحدث مباشرة"><svg viewBox="0 0 24 24"><path d="M12 15a3 3 0 0 0 3-3V6a3 3 0 0 0-6 0v6a3 3 0 0 0 3 3zm5-3a5 5 0 0 1-10 0H5a7 7 0 0 0 6 6.92V21h2v-2.08A7 7 0 0 0 19 12h-2z"/></svg></button>' +
+    '<button class="sw-mute" id="sw-mute" aria-label="' + strings.mute + '" title="' + strings.mute + '"><svg viewBox="0 0 24 24"><path d="M12 15a3 3 0 0 0 3-3V6a3 3 0 0 0-6 0v6a3 3 0 0 0 3 3zm5-3a5 5 0 0 1-10 0H5a7 7 0 0 0 6 6.92V21h2v-2.08A7 7 0 0 0 19 12h-2z"/></svg></button>' +
+    '<button class="sw-end" id="sw-end" aria-label="' + strings.end + '" title="' + strings.end + '"><svg viewBox="0 0 24 24"><path d="M6.62 10.79a15.05 15.05 0 0 0 6.59 6.59l2.2-2.2a1 1 0 0 1 1.02-.24 11.36 11.36 0 0 0 3.57.57 1 1 0 0 1 1 1V20a1 1 0 0 1-1 1A17 17 0 0 1 3 4a1 1 0 0 1 1-1h3.5a1 1 0 0 1 1 1 11.36 11.36 0 0 0 .57 3.57 1 1 0 0 1-.25 1.02z"/></svg></button>' +
+    '</div>' +
+    // شاشة البدء
+    '<div class="sw-start" id="sw-start">' +
+    '<button class="sw-start-btn" id="sw-start-btn"><svg viewBox="0 0 24 24"><path d="M6.62 10.79a15.05 15.05 0 0 0 6.59 6.59l2.2-2.2a1 1 0 0 1 1.02-.24 11.36 11.36 0 0 0 3.57.57 1 1 0 0 1 1 1V20a1 1 0 0 1-1 1A17 17 0 0 1 3 4a1 1 0 0 1 1-1h3.5a1 1 0 0 1 1 1 11.36 11.36 0 0 0 .57 3.57 1 1 0 0 1-.25 1.02z"/></svg>ابدأ المكالمة</button>' +
+    '<p class="sw-start-hint">تحدث مباشرة بدون الضغط — أو اكتب رسالتك<br/>وكيل زيون سعودي يفهم لهجتك</p>' +
+    '</div>' +
+    // شريط الخطأ
+    '<div class="sw-err" id="sw-err"><span id="sw-err-text"></span><button id="sw-retry" style="background:none;border:none;color:var(--dg);font-size:10px;cursor:pointer;text-decoration:underline;font-family:inherit">' + strings.retry + '</button></div>' +
+    '<a class="sw-credit" href="https://sawti.app" target="_blank" rel="noopener">مدعوم بـ Zion</a>' +
+    '</div>';
+  document.body.appendChild(root);
+
+  /* ================= عناصر ================= */
+  var $ = function (id) { return root.querySelector('#' + id); };
+  var panel = root.querySelector('.sw-panel');
+  var btn = root.querySelector('.sw-btn');
+  var el = {
+    dot: $('sw-dot'), avText: $('sw-av-txt'), name: $('sw-name'), sub: $('sw-sub'), call: $('sw-call'),
+    timer: $('sw-timer'), phase: $('sw-phase'), wave: $('sw-wave'), body: $('sw-body'),
+    typing: $('sw-typing'), ctrl: $('sw-ctrl'), input: $('sw-input'),
+    mic: $('sw-mic'), mute: $('sw-mute'), end: $('sw-end'), start: $('sw-start'),
+    startBtn: $('sw-start-btn'), err: $('sw-err'), errText: $('sw-err-text'),
+    retry: $('sw-retry'), close: root.querySelector('.sw-close'),
+  };
+
+  /* ================= أدوات ================= */
+  function api(path, body) {
+    return fetch(BASE + path, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body || {}),
+    }).then(function (r) { return r.json(); });
+  }
+  function msg(kind, text) {
+    var row = document.createElement('div');
+    row.className = 'sw-msg-row ' + kind;
+    // توحيد عرض الوكيل: كل رد بصورة رمزية (أول حرف) واسم الوكيل الفعلي — كبقية المنصة
+    if (kind === 'agent') {
+      var av = document.createElement('span');
+      av.className = 'sw-msg-av';
+      av.textContent = (state.agentName || 'و').trim().charAt(0);
+      row.appendChild(av);
+    }
+    var d = document.createElement('div');
+    d.className = 'sw-msg ' + kind;
+    if (kind === 'agent' && state.agentName) {
+      var lbl = document.createElement('div');
+      lbl.className = 'sw-msg-name';
+      lbl.textContent = state.agentName;
+      d.appendChild(lbl);
+    }
+    var body = document.createElement('div');
+    body.textContent = text;
+    d.appendChild(body);
+    row.appendChild(d);
+    el.body.appendChild(row);
+    el.body.scrollTop = el.body.scrollHeight;
+  }
+  function setPhase(p, text) {
+    state.phase = p;
+    el.phase.textContent = text;
+    el.wave.classList.toggle('on', p === 'listening' || p === 'speaking');
+    el.mic.classList.toggle('on', p === 'listening');
+    el.dot.classList.toggle('on', p === 'connected' || p === 'listening' || p === 'speaking');
+  }
+  function showError(text) { el.errText.textContent = text; el.err.classList.add('on'); }
+  function hideError() { el.err.classList.remove('on'); }
+  function startTimer() {
+    state.startedAt = Date.now();
+    stopTimer();
+    state.timerId = setInterval(function () {
+      var s = Math.floor((Date.now() - state.startedAt) / 1000);
+      var m = Math.floor(s / 60);
+      el.timer.textContent = String(m).padStart(2, '0') + ':' + String(s % 60).padStart(2, '0');
+    }, 1000);
+  }
+  function stopTimer() { if (state.timerId) { clearInterval(state.timerId); state.timerId = null; } }
+
+  /* ================= إدارة الموارد (منع التسريب) ================= */
+  function cleanup() {
+    // الصوت
+    if (state.audioEl) { try { state.audioEl.pause(); state.audioEl.src = ''; } catch (e) {} state.audioEl = null; }
+    // MediaStream — إيقاف كل track
+    if (state.mediaStream) {
+      state.mediaStream.getTracks().forEach(function (t) { try { t.stop(); } catch (e) {} });
+      state.mediaStream = null;
+    }
+    // Recognition — إزالة كل المستمعات ثم الإيقاف
+    if (state.recognition) {
+      try {
+        state.recognition.onresult = null; state.recognition.onerror = null; state.recognition.onend = null;
+        state.recognition.stop();
+      } catch (e) {}
+      state.recognition = null;
+    }
+    state.recognitionActive = false;
+    stopTimer();
+    state.callId = null; state.busy = false; state.speaking = false; state.ended = true;
+    state.reconnectAttempts = 0; state.ended = false;
+  }
+
+  /* ================= الميكروفون المستمر (getUserMedia + VAD) ================= */
+  function initMic() {
+    if (state.mediaStream) return Promise.resolve(state.mediaStream);
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) return Promise.reject(new Error('no-media'));
+    return navigator.mediaDevices.getUserMedia({
+      audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+    }).then(function (stream) {
+      state.mediaStream = stream;
+      // مؤشر مستوى الصوت الحقيقي (AnalyserNode) — للموجة
+      try {
+        var AC = window.AudioContext || window.webkitAudioContext;
+        if (AC) {
+          var ctx = new AC();
+          var src = ctx.createMediaStreamSource(stream);
+          var analyser = ctx.createAnalyser();
+          analyser.fftSize = 256;
+          src.connect(analyser);
+          var data = new Uint8Array(analyser.frequencyBinCount);
+          state._analyser = analyser; state._audioCtx = ctx; state._micData = data;
+        }
+      } catch (e) { /* تحليل المستوى اختياري */ }
+      return stream;
+    });
+  }
+
+  /* ================= Speech Recognition (مستمر) ================= */
+  function initRecognition() {
+    var SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+    if (!SR) return null;
+    if (state.recognition) return state.recognition;
+    var r = new SR();
+    r.lang = 'ar-SA';
+    r.continuous = true;   // ← مستمر: لا حاجة للضغط
+    r.interimResults = false;
+    state.recognition = r;
+    r.onresult = function (e) {
+      if (state.muted) return; // مكتوم: تجاهل
+      // صدى: أي نتيجة أثناء نطق الوكيل أو خلال 400ms بعده هي ردّه نفسه — تُهمل
+      if (state.agentSpeaking || Date.now() - (state.lastAgentSpeechEnd || 0) < 400) return;
+      var final = '';
+      for (var i = e.resultIndex; i < e.results.length; i++) {
+        if (e.results[i].isFinal) final += e.results[i][0].transcript;
+      }
+      if (!final.trim() || !state.callId) return;
+      // مدة كلام المتصل منذ أول لفظ مُكتشف — أساس التحقق من المقاطعة (>=250ms)
+      var now = Date.now();
+      var duration = state._lastSpeechStart ? now - state._lastSpeechStart : 300;
+      state._lastSpeechStart = null;
+      // أثناء نطق الوكيل: أرسلها كطلب مقاطعة يُحقَّق خادمياً (وليس تصريحاً أعمى)
+      if (state.agentSpeaking || !state.busy) {
+        turn(final.trim(), { speechDurationMs: duration, energy: micEnergy() });
+      }
+    };
+    r.onspeechstart = function () { if (!state._lastSpeechStart) state._lastSpeechStart = Date.now(); };
+    r.onerror = function (e) {
+      if (e.error === 'not-allowed' || e.error === 'service-not-allowed') {
+        showError(strings.locked + ' — استخدم الكتابة النصية بالأسفل');
+        el.mic.style.display = 'none';
+        return;
+      }
+      if (e.error === 'no-speech' || e.error === 'aborted') return; // طبيعي — أعد المحاولة
+      if (e.error === 'network') { showError(strings.offline); return; }
+      // إعادة تشغيل تلقائية عند انقطاع
+      if (state.callId) setTimeout(startListening, 400);
+    };
+    r.onend = function () {
+      state.recognitionActive = false;
+      // إعادة تلقائية أثناء المكالمة (استمرارية)
+      if (state.callId && !state.muted) setTimeout(startListening, 200);
+    };
+    return r;
+  }
+  function startListening() {
+    if (state.muted || !state.callId) return;
+    var r = initRecognition();
+    if (!r) return;
+    if (state.recognitionActive) return;
+    try { r.start(); state.recognitionActive = true; if (!state.agentSpeaking) setPhase('listening', strings.listening); } catch (e) { /* already */ }
+  }
+
+  /* مراقب الاستماع: إذا انطفأ التعرف بلا سبب أثناء مكالمة نشطة، أعده خلال 1.5s
+     — هذا يصلح «لا يستمع أحياناً» بعد فشل onend أو نطق طويل */
+  setInterval(function () {
+    if (!state.callId || state.muted) return;
+    if (!state.recognitionActive && !state.busy) startListening();
+  }, 1500);
+  // تعلم أرضية الضجيج باستمرار — المقاطعة يجب أن تعلوها (عامل >= 1.8 خادمياً)
+  setInterval(function () {
+    if (!state._analyser) return;
+    adaptNoiseFloor(micEnergy());
+  }, 400);
+  function stopListening() {
+    if (state.recognition) { try { state.recognition.stop(); } catch (e) {} }
+    state.recognitionActive = false;
+  }
+
+  /* ================= دورة المحادثة ================= */
+  /* قياس طاقة الميكروفون اللحظية — للتحقق من المقاطعة (فوق عتبة الضجيج) */
+  function micEnergy() {
+    try {
+      if (!state._analyser || !state._micData) return 0;
+      state._analyser.getByteFrequencyData(state._micData);
+      var sum = 0;
+      for (var i = 0; i < state._micData.length; i++) sum += state._micData[i];
+      return (sum / state._micData.length) / 255; // 0..1
+    } catch (e) { return 0; }
+  }
+  state._noiseFloor = 0.08;
+  function adaptNoiseFloor(e) {
+    if (state.agentSpeaking) return; // لا نتعلم أرضية الضجيج أثناء نطق الوكيل
+    state._noiseFloor = state._noiseFloor * 0.97 + Math.min(e, 0.3) * 0.03;
+  }
+
+  function turn(text, opts) {
+    opts = opts || {};
+    if (!state.callId) return;
+    // (5) رد واحد فقط: أثناء نطق الوكيل، الكلام الوارد = طلب مقاطعة يُحقَّق في المحرك
+    if (state.busy && !state.agentSpeaking) return;
+    state.busy = true;
+    var interrupted = Boolean(state.agentSpeaking);
+    var durationMs = opts.speechDurationMs || 300;
+    var energy = opts.energy || micEnergy();
+    if (!interrupted) msg('user', text); // في المقاطعة، يظهر كلام المتصل بعد قرار المحرك
+    el.typing.classList.add('on');
+    setPhase(interrupted ? 'connected' : 'thinking', interrupted ? strings.listening : strings.thinking);
+    stopListening(); // أوقف الاستماع أثناء التفكير (يُفك عند بدء النطق)
+
+    api('/api/widget/public', {
+      token: token, action: 'turn', call_id: state.callId, utterance: text,
+      interrupted: interrupted,
+      speech_duration_ms: durationMs,
+      energy: energy,
+      is_final: true,
+      noise_floor: state._noiseFloor,
+    })
+      .then(function (res) {
+        el.typing.classList.remove('on');
+        state.busy = false;
+        if (res.error) { showError(res.error); startListening(); return; }
+        // المحرك أسقط الدورة (صدى/تردد/ليست مقاطعة حقيقية) — لا رسالة، والمكالمة تستمر
+        if (res.dropped) {
+          if (interrupted) msg('user', text + ' — تجاهلها المحرك (' + (res.reason || '') + ')');
+          startListening();
+          return;
+        }
+        // مقاطعة مؤكدة من المحرك: أوقف صوت الوكيل فوراً وأفرغ طابور النطق
+        if (interrupted && window.speechSynthesis) {
+          try { window.speechSynthesis.cancel(); } catch (e) {}
+        }
+        msg('agent', res.reply);
+        state.agentSpeaking = true;
+        setPhase('speaking', strings.speaking);
+        // منع الصدى: نوقف التعرف الزيون تماماً أثناء نطق الوكيل — Web Speech يسمع
+        // صوت المتصفح فيرى "رد الوكيل" كلاماً للمتصل فيرد الوكيل على نفسه.
+        // المقاطعة الحقيقية متاحة عبر زر الكتم/الإيقاف وبعد انتهاء النطق مباشرة.
+        stopListening();
+        speak(res.reply).then(function () { afterAgentSpeech(); }).catch(function () { afterAgentSpeech(); });
+      })
+      .catch(function (err) {
+        el.typing.classList.remove('on');
+        state.busy = false;
+        // إعادة اتصال: محاولتان ثم رسالة
+        state.reconnectAttempts++;
+        if (state.reconnectAttempts <= 2) {
+          setPhase('connected', 'إعادة المحاولة…');
+          // إعادة المحاولة بلا تكرار رسالة المتصل في السجل (هو مكتوب مرة واحدة)
+          setTimeout(function () { turn(text, { retry: true }); }, 1200);
+        } else {
+          showError(strings.offline + ' — يمكنك الكتابة في الحقل بالأسفل');
+          setPhase('connected', strings.connected);
+          state.busy = false;
+          state.reconnectAttempts = 0; state.ended = false;
+          startListening(); // نستمر بالاستماع بلا انهيار الجلسة
+        }
+      });
+  }
+
+  /* استئناف الاستماع بعد نطق الوكيل — بتأخير 350ms يقصّ الذيل الزيون للـTTS
+     (نفس نافذة منع الصدى 300ms التي يفرضها محرك الخادم) */
+  function afterAgentSpeech() {
+    state.agentSpeaking = false;
+    state.lastAgentSpeechEnd = Date.now();
+    if (!state.callId || state.ended) return;
+    setPhase('listening', strings.listening);
+    setTimeout(function () { if (!state.agentSpeaking && !state.busy) startListening(); }, 350);
+  }
+
+  /* ================= TTS (المزود + fallback للمتصفح) ================= */
+  function speak(text) {
+    if (!text || !text.trim()) return Promise.resolve();
+    return fetch(BASE + '/api/voices', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ token: token, text: text }),
+    }).then(function (r) { return r.json(); }).then(function (v) {
+      if (v.audio_base64 && v.audio_base64.length > 500) {
+        // صوت حقيقي من Groq
+        return new Promise(function (resolve) {
+          var audio = new Audio('data:audio/' + (v.format || 'wav') + ';base64,' + v.audio_base64);
+          state.audioEl = audio;
+          audio.onended = resolve;
+          audio.onerror = resolve;
+          audio.play().catch(resolve);
+        });
+      }
+      // fallback: صوت المتصفح (Speech Synthesis ar-SA)
+      return browserSpeak(text);
+    }).catch(function () {
+      return browserSpeak(text);
+    });
+  }
+
+  /** صوت المتصفح الاحتياطي — يعمل دائماً حتى عند فشل Groq (rate limit) */
+  function browserSpeak(text) {
+    return new Promise(function (resolve) {
+      if (!window.speechSynthesis) { resolve(); return; }
+      try {
+        window.speechSynthesis.cancel();
+        var u = new SpeechSynthesisUtterance(text);
+        u.lang = 'ar-SA';
+        u.rate = 0.95;
+        var voices = window.speechSynthesis.getVoices() || [];
+        var ar = voices.filter(function (v) { return (v.lang || '').indexOf('ar') === 0; });
+        if (ar.length) u.voice = ar[0];
+        u.onend = resolve;
+        u.onerror = resolve;
+        window.speechSynthesis.speak(u);
+        // مؤقت أمان: resolve بعد مدة تقديرية (بلا نهاية أحياناً)
+        var est = Math.min(30000, 1200 + text.length * 90);
+        setTimeout(resolve, est);
+      } catch (e) { resolve(); }
+    });
+  }
+
+  /* ================= بدء المكالمة (مرة واحدة فقط) ================= */
+  function startCall() {
+    if (state.callId || state.busy) return; // منع الجلسات المزدوجة
+    state.busy = true;
+    hideError();
+    el.start.style.display = 'none';
+    el.call.classList.add('on');
+    el.ctrl.style.display = 'flex';
+    setPhase('connecting', strings.connecting);
+    el.timer.textContent = '00:00';
+    msg('sys', strings.connecting);
+
+    // 1) الميكروفون أولاً (إذن المستخدم)
+    initMic().catch(function (err) {
+      // متصفح بلا ميكروفون أو رفض الإذن — الكتابة النصية متاحة دائماً
+      var hasSR = window.SpeechRecognition || window.webkitSpeechRecognition;
+      if (!hasSR) {
+        msg('sys', 'متصفحك لا يدعم التعرف الزيون — اكتب رسالتك في الحقل بالأسفل');
+        el.mic.style.display = 'none';
+      } else if (err && (err.name === 'NotAllowedError' || err.name === 'PermissionDeniedError')) {
+        showError(strings.locked + ' — استخدم الكتابة النصية');
+        el.mic.style.display = 'none';
+      }
+    });
+
+    // 2) بيانات الوكيل + بدء الجلسة
+    fetch(BASE + '/api/widget/public?token=' + encodeURIComponent(token))
+      .then(function (r) { return r.json(); })
+      .then(function (info) {
+        if (info.error) throw new Error(info.error);
+        if (info.agent && info.agent.name) {
+          state.agentName = info.agent.name;
+          el.name.textContent = info.agent.name;
+          // الصورة الرمزية في الرأس تحمل أول حرف اسم الوكيل — عرض موحّد مع التطبيق
+          if (el.avText) el.avText.textContent = info.agent.name.trim().charAt(0);
+          el.sub.textContent = 'وكيل زيون · ' + (info.agent.dialect === 'saudi' ? 'لهجة سعودية' : 'متاح الآن');
+        }
+        return api('/api/widget/public', { token: token, action: 'start', visitor: 'widget' });
+      })
+      .then(function (res) {
+        if (res.error || !res.call_id) throw new Error(res.error || 'فشل البدء');
+        state.callId = res.call_id;
+        state.busy = false;
+        startTimer();
+        setPhase('connected', strings.connected);
+        // ترحيب واحد فقط
+        msg('agent', res.greeting || strings.welcome);
+        stopListening(); // لا استماع أثناء نطق الترحيب (منع الصدى)
+        speak(res.greeting || strings.welcome).then(function () { afterAgentSpeech(); }).catch(function () { afterAgentSpeech(); });
+      })
+      .catch(function (err) {
+        state.busy = false;
+        showError(err.message || strings.error);
+        resetUI();
+      });
+  }
+
+  /* ================= إنهاء المكالمة ================= */
+  function endCall() {
+    var id = state.callId;
+    cleanup();
+    resetUI();
+    msg('sys', strings.ended);
+    if (id) api('/api/widget/public', { token: token, action: 'end', call_id: id, outcome: 'resolved' }).catch(function () {});
+  }
+
+  function resetUI() {
+    el.call.classList.remove('on');
+    el.ctrl.style.display = 'flex'; // شريط التحكم دائماً مرئي (الحقل النصي + زر البدء)
+    el.start.style.display = 'flex';
+    el.timer.textContent = '00:00';
+    el.typing.classList.remove('on');
+    el.wave.classList.remove('on');
+    el.mic.classList.remove('on');
+    el.mute.classList.remove('on');
+    el.dot.classList.remove('on');
+    el.sub.textContent = 'جاهز للخدمة';
+  }
+
+  /* ================= الأحداث ================= */
+  btn.addEventListener('click', function () {
+    var open = panel.classList.toggle('open');
+    btn.classList.toggle('on', open);
+  });
+  el.close.addEventListener('click', function () {
+    if (state.callId) endCall();
+    else { panel.classList.remove('open'); btn.classList.remove('on'); }
+  });
+  el.startBtn.addEventListener('click', startCall);
+  el.end.addEventListener('click', endCall);
+
+  // الكتم: يوقف الاستماع ويعطل track الميكروفون فعلياً (أداء وخصوصية)
+  el.mute.addEventListener('click', function () {
+    state.muted = !state.muted;
+    el.mute.classList.toggle('on', state.muted);
+    if (state.mediaStream) {
+      state.mediaStream.getAudioTracks().forEach(function (t) { t.enabled = !state.muted; });
+    }
+    if (state.muted) { stopListening(); setPhase('connected', 'الميكروفون مكتوم'); }
+    else if (state.callId) { startListening(); }
+  });
+
+  // زر الميكروفون: حالة الاستماع (إيقاف/تشغيل يدوي للاستماع)
+  el.mic.addEventListener('click', function () {
+    if (!state.callId) { startCall(); return; }
+    if (state.recognitionActive) { stopListening(); setPhase('connected', strings.connected); }
+    else startListening();
+  });
+
+  // إرسال نصي
+  el.input.addEventListener('keydown', function (e) {
+    if (e.key === 'Enter' && el.input.value.trim()) {
+      var v = el.input.value.trim();
+      el.input.value = '';
+      turn(v);
+    }
+  });
+
+  // إعادة المحاولة
+  el.retry.addEventListener('click', function () { hideError(); if (!state.callId) startCall(); });
+
+  // إيقاف كامل عند مغادرة الصفحة
+  window.addEventListener('beforeunload', function () { if (state.callId) endCall(); });
+  // تنظيف عند إخفاء التبويب (توفير CPU)
+  document.addEventListener('visibilitychange', function () {
+    if (document.hidden && state.callId && state.muted) stopListening();
+  });
+})();

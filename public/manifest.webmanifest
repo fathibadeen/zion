@@ -1,0 +1,14 @@
+{
+  "name": "Sawti — AI Business Operations Platform",
+  "short_name": "Sawti",
+  "description": "وكلاء صوتيون بالذكاء الاصطناعي باللهجة السعودية — مكالمات وواتساب وعمليات في مكان واحد",
+  "dir": "rtl",
+  "lang": "ar",
+  "start_url": "/app",
+  "display": "standalone",
+  "background_color": "#0C1220",
+  "theme_color": "#2ED3A5",
+  "icons": [
+    { "src": "/favicon.svg", "sizes": "any", "type": "image/svg+xml" }
+  ]
+}
