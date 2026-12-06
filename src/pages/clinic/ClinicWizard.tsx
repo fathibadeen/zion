@@ -69,10 +69,11 @@ export default function ClinicWizard() {
       const c = data.clinic;
       setProfile({ name: c.name, display_name: c.display_name, facility_type: c.facility_type, primary_specialty: c.primary_specialty, description: c.description, phone: c.phone, whatsapp: c.whatsapp, email: c.email, website: c.website, city: c.city, address: c.address, maps_url: c.maps_url, license_id: c.license_id });
       if (c.permissions) setPermissions({ ...DEFAULT_PERMISSIONS, ...c.permissions });
-      setBranches((data.branches || []).map((b: any) => ({ name: b.name, city: b.city, address: b.address, maps_url: b.maps_url, phone: b.phone, working_hours: b.working_hours, breaks: b.breaks })));
-      setDoctors((data.doctors || []).map((d: any) => ({ name: d.name, title: d.title, specialty: d.specialty, subspecialty: d.subspecialty, bio: d.bio, branch_id: d.branch_id, bookable: d.bookable })));
-      setServices((data.services || []).map((s: any) => ({ department: s.department, name: s.name, description: s.description, duration_minutes: s.duration_minutes, price: s.price, price_type: s.price_type, booking_conditions: s.booking_conditions })));
-      setInsurers((data.insurers || []).map((i: any) => ({ name: i.name, approval_required: i.approval_required, conditions: i.conditions, notes: i.notes })));
+      // نحتفظ بمعرّفات الصفوف: الحفظ يعمل upsert بالمُعرِّف فلا تُفقد روابط المواعيد
+      setBranches((data.branches || []).map((b: any) => ({ id: b.id, name: b.name, city: b.city, address: b.address, maps_url: b.maps_url, phone: b.phone, working_hours: b.working_hours, breaks: b.breaks })));
+      setDoctors((data.doctors || []).map((d: any) => ({ id: d.id, name: d.name, title: d.title, specialty: d.specialty, subspecialty: d.subspecialty, bio: d.bio, branch_id: d.branch_id, bookable: d.bookable })));
+      setServices((data.services || []).map((s: any) => ({ id: s.id, department: s.department, name: s.name, description: s.description, duration_minutes: s.duration_minutes, price: s.price, price_type: s.price_type, booking_conditions: s.booking_conditions })));
+      setInsurers((data.insurers || []).map((i: any) => ({ id: i.id, name: i.name, approval_required: i.approval_required, conditions: i.conditions, notes: i.notes })));
     }
   }
 
@@ -209,7 +210,7 @@ export default function ClinicWizard() {
                 <Field label="الاسم *"><Input value={d.name} onChange={(e: any) => setDoctors(doctors.map((x: any, j: number) => j === i ? { ...x, name: e.target.value } : x))} placeholder="د. أحمد الشمري" /></Field>
                 <Field label="اللقب"><Input value={d.title || ''} onChange={(e: any) => setDoctors(doctors.map((x: any, j: number) => j === i ? { ...x, title: e.target.value } : x))} placeholder="استشاري" /></Field>
                 <Field label="التخصص"><Input value={d.specialty || ''} onChange={(e: any) => setDoctors(doctors.map((x: any, j: number) => j === i ? { ...x, specialty: e.target.value } : x))} placeholder="باطنة" /></Field>
-                <Field label="الفرع"><Select value={d.branch_id || ''} onChange={(e: any) => setDoctors(doctors.map((x: any, j: number) => j === i ? { ...x, branch_id: e.target.value || null } : x))}><option value="">—</option>{branches.map((b: any) => <option key={b.name} value={undefined}>{b.name}</option>)}</Select></Field>
+                <Field label="الفرع"><Select value={d.branch_id || ''} onChange={(e: any) => setDoctors(doctors.map((x: any, j: number) => j === i ? { ...x, branch_id: e.target.value || null } : x))}><option value="">—</option>{branches.map((b: any) => <option key={b.id || b.name} value={b.id || ''}>{b.name}</option>)}</Select></Field>
                 <Field label="قابل للحجز" ><div className="pt-1"><Switch checked={d.bookable !== false} onChange={(v: any) => setDoctors(doctors.map((x: any, j: number) => j === i ? { ...x, bookable: v } : x))} /></div></Field>
                 <Field label="نبذة مهنية" ><Input value={d.bio || ''} onChange={(e: any) => setDoctors(doctors.map((x: any, j: number) => j === i ? { ...x, bio: e.target.value } : x))} /></Field>
                 <Button variant="ghost" size="sm" className="md:col-span-4 text-danger" onClick={() => setDoctors(doctors.filter((_: any, j: number) => j !== i))}>حذف</Button>

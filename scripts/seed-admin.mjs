@@ -106,7 +106,7 @@ async function main() {
   if (!existingProviders || !existingProviders.length) {
     await supabase.from('ai_providers').insert([
       { category: 'stt', provider: 'groq', name: 'Groq Whisper', model: 'whisper-large-v3-turbo', is_default: true, is_active: true, status: 'not_configured', rate_limit_per_min: 120, pricing: { per_hour_usd: 0.04 } },
-      { category: 'llm', provider: 'groq', name: 'Groq LLM', model: 'llama-3.3-70b-versatile', is_default: true, is_active: true, status: 'not_configured', rate_limit_per_min: 120, pricing: { per_million_tokens_usd: 0.6 } },
+      { category: 'llm', provider: 'groq', name: 'Groq LLM', model: 'openai/gpt-oss-120b', is_default: true, is_active: true, status: 'not_configured', rate_limit_per_min: 120, pricing: { per_million_tokens_usd: 0.6 } },
       { category: 'tts', provider: 'groq', name: 'Groq Orpheus Saudi', model: 'canopylabs/orpheus-arabic-saudi', is_default: true, is_active: true, status: 'not_configured', rate_limit_per_min: 60, pricing: { per_million_chars_usd: 40, max_chars_per_request: 200 } },
       { category: 'telephony', provider: 'asterisk', name: 'Asterisk ARI', model: 'ari-external-media', is_default: true, is_active: true, status: 'not_configured', rate_limit_per_min: 0, pricing: { per_minute_usd: 0.12 } },
       { category: 'storage', provider: 's3', name: 'S3 Compatible', model: 'standard', is_default: true, is_active: true, status: 'not_configured', rate_limit_per_min: 0, pricing: { per_gb_month_usd: 0.023 } },

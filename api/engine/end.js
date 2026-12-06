@@ -4,6 +4,7 @@
 import { withApi, requireUser, requireMembership, getOrgId, audit, ApiError } from '../../engine/api-helpers.js';
 import supabase from '../db-client.js';
 import { CallSession } from '../../engine/session.js';
+import { realtimeRegistry } from '../../engine/realtime/session.js';
 
 export default withApi(async (req, res) => {
   if (req.method !== 'POST') return res.status(405).json({ error: 'استخدم POST للإنهاء' });
@@ -42,6 +43,7 @@ export default withApi(async (req, res) => {
   }
 
   const summary = await session.endCall({ outcome: finalOutcome, hangupCause: 'browser-test' });
+  realtimeRegistry.endByConversation(call_id, organizationId, 'call_ended');
   await audit(organizationId, authUser, 'engine.test_session_ended', 'call', call_id, { outcome: finalOutcome });
   return res.status(200).json(summary);
 });

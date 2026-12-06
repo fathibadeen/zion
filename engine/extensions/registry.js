@@ -13,6 +13,7 @@ import {
   computeAvailableSlots as clinicSlots, createAppointment, rescheduleAppointment,
   cancelAppointment, findPatientAppointments, getClinic,
 } from '../clinic/core.js';
+import { isCancelled } from '../clinic/reminders.js';
 import {
   getLogisticsSettings, getShipmentForCaller, decidePolicy, idemKeyFor, shipmentStatusInfo,
 } from '../logistics/core.js';
@@ -49,8 +50,8 @@ const REGISTRY = [
       { name: 'list_available_slots', description: 'عرض المواعيد المتاحة لليوم/الأسبوع (محسوبة فعلياً من ساعات العمل مستثنياً المحجوز)', inputs: ['date'], optional_inputs: ['branch', 'doctor'] },
       { name: 'book_appointment', description: 'حجز موعد وتأكيده (يُحفظ فعلياً بعد تأكيد العميل)', inputs: ['date', 'time', 'customer_name', 'customer_phone'], optional_inputs: ['branch', 'doctor', 'specialty', 'service', 'idempotency_key'] },
       { name: 'appointment_search', description: 'البحث عن موعد قائم برقم المرجع أو برقم جوال المريض (يكفي أحدهما)', inputs: [], optional_inputs: ['booking_ref', 'customer_phone'] },
-      { name: 'reschedule_appointment', description: 'تعديل موعد قائم إلى وقت جديد (يتطلب تحقق المريض + تأكيده)', inputs: ['booking_ref', 'new_date', 'new_time'], optional_inputs: ['customer_phone'] },
-      { name: 'cancel_appointment', description: 'إلغاء موعد (يتطلب تحقق المريض + تأكيداً صريحاً)', inputs: ['booking_ref', 'reason'], optional_inputs: ['customer_phone'] },
+      { name: 'reschedule_appointment', description: 'تعديل موعد قائم إلى وقت جديد (يتطلب تحقق المريض بجواله المسجل + تأكيده)', inputs: ['booking_ref', 'new_date', 'new_time', 'customer_phone'] },
+      { name: 'cancel_appointment', description: 'إلغاء موعد (يتطلب تحقق المريض بجواله المسجل + تأكيداً صريحاً)', inputs: ['booking_ref', 'reason', 'customer_phone'] },
       { name: 'confirm_appointment', description: 'تأكيد موعد من قبل المريض (يحوّل الحالة من pending إلى confirmed)', inputs: ['booking_ref'], optional_inputs: ['customer_phone'] },
     ],
   },
@@ -86,8 +87,8 @@ const REGISTRY = [
       { name: 'appointment.get_available_slots', description: 'أوقات متاحة محسوبة من الدوام ناقص المحجوز (الفرع الأول نشطاً إن لم يُحدد)', inputs: ['date'], severity: 'low' },
       { name: 'appointment.search', description: 'مواعيد مريض بعد تحقق الهوية (بجواله المسجل)', inputs: ['phone'], severity: 'medium' },
       { name: 'appointment.create', description: 'إنشاء موعد (confirmed/pending حسب الصلاحية) مع منع تصادم على الخادم — الفرع/الطبيب/الخدمة اختيارية وتُحل داخلياً', inputs: ['date', 'time', 'patient_name', 'patient_phone'], optional_inputs: ['branch_id', 'doctor_id', 'service_id'], severity: 'high', requires_approval: 'booking_policy' },
-      { name: 'appointment.reschedule', description: 'تعديل موعد بعد تحقق الهوية وتوفر الوقت', inputs: ['appointment_id', 'new_date', 'new_time'], severity: 'high' },
-      { name: 'appointment.cancel', description: 'إلغاء موعد بعد تحقق الهوية والسياسة', inputs: ['appointment_id'], severity: 'high' },
+      { name: 'appointment.reschedule', description: 'تعديل موعد بعد تحقق الهوية (الجوال المسجل إلزامي) وتوفر الوقت', inputs: ['appointment_id', 'new_date', 'new_time', 'patient_phone'], severity: 'high' },
+      { name: 'appointment.cancel', description: 'إلغاء موعد بعد تحقق الهوية (الجوال المسجل إلزامي) والسياسة', inputs: ['appointment_id', 'patient_phone'], severity: 'high' },
       { name: 'patient.search', description: 'بحث مريض داخلي (بجواله)', inputs: ['phone'], severity: 'medium' },
       { name: 'complaint.create', description: 'تسجيل شكوى مريض', inputs: ['summary', 'phone'], severity: 'medium' },
       { name: 'complaint.get_status', description: 'حالة شكوى', inputs: ['ref'], severity: 'low' },
@@ -408,7 +409,7 @@ export async function executeInternalTool({ extCode, toolName, toolInput, ctx, s
     if (unifiedClinic && ['list_available_slots', 'book_appointment', 'reschedule_appointment', 'cancel_appointment', 'search_appointment'].includes(toolName)) {
       const U = unifiedClinic.id;
       if (toolName === 'list_available_slots') {
-        const r = await clinicSlots(supabase, { clinicId: U, date: toolInput.date, branchId: toolInput.branch_id, doctorId: toolInput.doctor_id, serviceId: toolInput.service_id });
+        const r = await clinicSlots(supabase, { organizationId, clinicId: U, date: toolInput.date, branchId: toolInput.branch_id, doctorId: toolInput.doctor_id, serviceId: toolInput.service_id });
         if (!r.ok) return { ok: false, code: r.code, honest_reply: r.honest_reason || 'تعذّر جلب الأوقات المتاحة حالياً' };
         if (!(r.slots || []).length) return { ok: true, slots: [], honest_reply: r.honest_reason || 'لا أوقات متاحة في هذا اليوم' };
         return { ok: true, provider: 'internal', slots: r.slots, branch: r.branch, honest_reply: 'الأوقات المتاحة: ' + r.slots.join('، ') };
@@ -424,11 +425,11 @@ export async function executeInternalTool({ extCode, toolName, toolInput, ctx, s
         return { ok: r.ok, code: r.code, status: r.status, ref: r.ref, when: r.when, alternatives: r.alternatives, honest_reply: r.honest_reply || r.message };
       }
       if (toolName === 'search_appointment') {
-        const r = await findPatientAppointments(supabase, { clinicId: U, phone: toolInput.customer_phone || toolInput.phone, name: toolInput.customer_name || toolInput.name });
+        const r = await findPatientAppointments(supabase, { organizationId, clinicId: U, phone: toolInput.customer_phone || toolInput.phone, name: toolInput.customer_name || toolInput.name });
         return { ok: r.ok, code: r.code, appointments: r.appointments, honest_reply: r.honest_reply || r.message };
       }
       // reschedule/cancel: نبني على بحث موحد ثم نعيد استخدام نواة العيادة
-      const found = await findPatientAppointments(supabase, { clinicId: U, phone: toolInput.customer_phone || toolInput.phone, name: toolInput.customer_name });
+      const found = await findPatientAppointments(supabase, { organizationId, clinicId: U, phone: toolInput.customer_phone || toolInput.phone, name: toolInput.customer_name });
       const target = found.ok ? (found.appointments || [])[0] : null;
       if (toolName === 'reschedule_appointment') {
         if (!target) return { ok: false, code: 'not_found', honest_reply: found.honest_reply || 'ما لقيت حجزاً بهذه البيانات' };
@@ -457,7 +458,7 @@ export async function executeInternalTool({ extCode, toolName, toolInput, ctx, s
         slotMinutes = Number(cfg.config.slot_minutes) || slotMinutes;
       }
       const { data: booked } = await supabase.from('extension_operations')
-        .select('detail').eq('organization_id', organizationId).eq('extension_code', 'booking').neq('status', 'canceled');
+        .select('detail').eq('organization_id', organizationId).eq('extension_code', 'booking').neq('status', 'canceled').neq('status', 'cancelled');
       const bookedSlots = (booked || []).map((r) => r.detail?.time).filter(Boolean);
       const res = computeAvailableSlots({ businessHours, slotMinutes, bookedSlots, date: toolInput.date });
       return { ok: res.ok, provider: 'internal', ...res };
@@ -482,7 +483,7 @@ export async function executeInternalTool({ extCode, toolName, toolInput, ctx, s
       // 1) تحقق من التوفر فعلياً (منع الحجز المزدوج)
       const { data: dup } = await supabase.from('extension_operations')
         .select('id, ref').eq('organization_id', organizationId).eq('extension_code', 'booking')
-        .eq('status', 'confirmed').neq('status', 'canceled')
+        .eq('status', 'confirmed').neq('status', 'canceled').neq('status', 'cancelled')
         .contains('detail', { time: toolInput.time })
         .limit(1);
       if (dup && dup.length) {
@@ -735,7 +736,7 @@ export async function executeInternalTool({ extCode, toolName, toolInput, ctx, s
       const phone = String(toolInput.customer_phone || '').trim();
       if (!ref && !phone) return { ok: false, message: 'أعطني رقم الحجز أو رقم جوالك للبحث' };
       let q = supabase.from('extension_operations').select('id, ref, status, detail, scheduled_at, customer_name, customer_phone, subject')
-        .eq('organization_id', organizationId).eq('extension_code', 'booking').neq('status', 'canceled');
+        .eq('organization_id', organizationId).eq('extension_code', 'booking').neq('status', 'canceled').neq('status', 'cancelled');
       if (ref) q = q.eq('ref', ref);
       else q = q.eq('customer_phone', phone);
       const { data: found, error } = await q.order('created_at', { ascending: false }).limit(5);
@@ -768,9 +769,11 @@ export async function executeInternalTool({ extCode, toolName, toolInput, ctx, s
     /* تعديل موعد: تحقق المريض + فحص توفر الوقت الجديد + تنفيذ + تحقق النتيجة */
     if (toolName === 'reschedule_appointment') {
       const ref = toolInput.booking_ref;
+      // تحقق الهوية إلزامي في المسارين (سجل العميل وclinic_appointments) — لا تعديل بلا جوال
+      if (!String(toolInput.customer_phone || '').trim()) return { ok: false, code: 'identity_required', message: 'الجوال المسجل في الحجز مطلوب للتحقق قبل التعديل' };
       const loaded = await loadBooking(ref, toolInput.customer_phone);
       if (!loaded.ok) return loaded;
-      if (loaded.row.status === 'canceled') return { ok: false, code: 'already_canceled', message: 'هذا الحجز ملغي — أنشئ حجزاً جديداً' };
+      if (isCancelled(loaded.row.status)) return { ok: false, code: 'already_canceled', message: 'هذا الحجز ملغي — أنشئ حجزاً جديداً' };
       const newDate = String(toolInput.new_date || '').trim();
       const newTime = String(toolInput.new_time || '').trim();
       if (!newDate || !newTime) return { ok: false, code: 'missing_fields', message: 'أحتاج التاريخ الجديد والوقت الجديد' };
@@ -780,7 +783,7 @@ export async function executeInternalTool({ extCode, toolName, toolInput, ctx, s
       const slotMinutes = Number(cfgRow?.config?.slot_minutes) || 30;
       const { data: booked } = await supabase.from('extension_operations')
         .select('detail, ref').eq('organization_id', organizationId).eq('extension_code', 'booking')
-        .neq('status', 'canceled').neq('ref', String(ref));
+        .neq('status', 'canceled').neq('status', 'cancelled').neq('ref', String(ref));
       const bookedTimes = (booked || []).map((r) => String(r.detail?.time || '')).filter(Boolean);
       const slots = computeAvailableSlots({ businessHours, slotMinutes, bookedSlots: bookedTimes, date: newDate });
       if (!slots.slots.includes(newTime)) {
@@ -806,9 +809,10 @@ export async function executeInternalTool({ extCode, toolName, toolInput, ctx, s
     /* إلغاء موعد: تحقق المريض + سياسة + تأكيد صريح + تنفيذ + تحقق */
     if (toolName === 'cancel_appointment') {
       const ref = toolInput.booking_ref;
+      if (!String(toolInput.customer_phone || '').trim()) return { ok: false, code: 'identity_required', message: 'الجوال المسجل في الحجز مطلوب للتحقق قبل الإلغاء' };
       const loaded = await loadBooking(ref, toolInput.customer_phone);
       if (!loaded.ok) return loaded;
-      if (loaded.row.status === 'canceled') return { ok: false, code: 'already_canceled', message: 'الحجز ملغي مسبقاً' };
+      if (isCancelled(loaded.row.status)) return { ok: false, code: 'already_canceled', message: 'الحجز ملغي مسبقاً' };
       // سياسة الإلغاء من إعدادات العيادة (إن ضُبطت)
       const { data: cfgRow } = await supabase.from('extension_settings').select('config').eq('organization_id', organizationId).eq('extension_code', 'booking').maybeSingle();
       const policy = cfgRow?.config?.cancellation_policy || null;
@@ -827,7 +831,7 @@ export async function executeInternalTool({ extCode, toolName, toolInput, ctx, s
       const loaded = await loadBooking(ref, toolInput.customer_phone);
       if (!loaded.ok) return loaded;
       if (loaded.row.status === 'confirmed') return { ok: true, ref: String(ref), message: `حجزك ${ref} مؤكد مسبقاً` };
-      if (loaded.row.status === 'canceled') return { ok: false, code: 'already_canceled', message: 'لا يمكن تأكيد حجز ملغي' };
+      if (isCancelled(loaded.row.status)) return { ok: false, code: 'already_canceled', message: 'لا يمكن تأكيد حجز ملغي' };
       const { data: confirmed, error } = await supabase.from('extension_operations')
         .update({ status: 'confirmed', detail: { ...(loaded.row.detail || {}), confirmed_by_patient: true }, updated_at: new Date().toISOString() })
         .eq('id', loaded.row.id).select().maybeSingle();
@@ -1105,7 +1109,7 @@ export async function executeInternalTool({ extCode, toolName, toolInput, ctx, s
     }
     // ── المواعيد ──
     if (toolName === 'appointment.get_available_slots') {
-      const r = await clinicSlots(supabase, { clinicId: C, date: toolInput.date, branchId: toolInput.branch_id, doctorId: toolInput.doctor_id, serviceId: toolInput.service_id });
+      const r = await clinicSlots(supabase, { organizationId, clinicId: C, date: toolInput.date, branchId: toolInput.branch_id, doctorId: toolInput.doctor_id, serviceId: toolInput.service_id });
       if (!r.ok) return { ok: false, code: r.code, honest_reply: r.honest_reason || 'تعذّر جلب الأوقات المتاحة حالياً' };
       if (!(r.slots || []).length) return { ok: true, slots: [], honest_reply: r.honest_reason || 'لا أوقات متاحة في هذا اليوم' };
       return { ok: true, slots: r.slots, branch: r.branch, honest_reply: 'الأوقات المتاحة يوم ' + toolInput.date + ': ' + r.slots.map((x) => x).join('، ') };
@@ -1131,7 +1135,7 @@ export async function executeInternalTool({ extCode, toolName, toolInput, ctx, s
       return { ok: r.ok, code: r.code, honest_reply: r.honest_reply || r.message };
     }
     if (toolName === 'appointment.search') {
-      const r = await findPatientAppointments(supabase, { clinicId: C, phone: toolInput.phone, name: toolInput.name });
+      const r = await findPatientAppointments(supabase, { organizationId, clinicId: C, phone: toolInput.phone, name: toolInput.name });
       await log?.({ result: r.ok ? 'success' : 'not_found', action: 'clinic.appointment.search', detail: { found: r.count || 0 } });
       return { ok: r.ok, code: r.code, appointments: r.appointments, honest_reply: r.honest_reply || r.message };
     }
@@ -1146,7 +1150,7 @@ export async function executeInternalTool({ extCode, toolName, toolInput, ctx, s
     // ── الشكاوى والتحويل ──
     if (toolName === 'complaint.create') {
       const ref = 'CMP-' + Date.now().toString(36).toUpperCase();
-      const { error } = await supabase.from('extension_operations').insert({ id: randomUUID(), organization_id: organizationId, extension_code: 'clinic', ref, agent_id: agentId, channel, status: 'pending', subject: 'شكوى مريض', detail: { summary: toolInput.summary, phone_masked: String(toolInput.phone || '').slice(-4).padStart(String(toolInput.phone || '').length, '•') } });
+      const { error } = await supabase.from('extension_operations').insert({ id: randomUUID(), organization_id: organizationId, extension_code: 'clinic', ref, agent_id: agentId, channel, status: 'pending', subject: 'شكوى مريض', detail: { summary: toolInput.summary, clinic_id: C, phone_masked: String(toolInput.phone || '').slice(-4).padStart(String(toolInput.phone || '').length, '•') } });
       if (error) return { ok: false, code: 'save_failed', honest_reply: 'تعذّر تسجيل الشكوى حالياً — أحوّلك لموظف' };
       await log?.({ result: 'success', action: 'clinic.complaint.create', detail: { ref } });
       return { ok: true, ref, honest_reply: `سجّلت شكواك بمرجع ${ref} — يتابعها فريقنا ونعود إليك` };

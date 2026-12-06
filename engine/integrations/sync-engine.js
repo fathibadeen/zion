@@ -35,9 +35,10 @@ async function updateConnectionMeta(supabase, connection, patch) {
 
 /** اكتب سجل تكامل — لا أسرار أبداً. */
 export async function logIntegration(supabase, { organizationId, connectionId, jobId, level, event, detail }) {
-  const { error } = await supabase.from('integration_logs_v2').insert({
+  const { error } = await supabase.from('integration_logs').insert({
     organization_id: organizationId, connection_id: connectionId, job_id: jobId || null,
     level: level || 'info', event, detail: detail || {},
+    ok: (level || 'info') !== 'error',
   });
   if (error) console.error('[integration:log]', error.message);
 }

@@ -21,6 +21,15 @@ export default defineConfig(async ({ mode }) => {
     plugins,
     envPrefix: ['VITE_', 'NEXT_PUBLIC_'],
     define: processEnvDefines,
+    server: {
+      // دوال serverless تُنفَّذ محلياً عبر scripts/dev-api.mjs (المنفذ 3001)
+      proxy: {
+        '/api': {
+          target: process.env.DEV_API_URL || 'http://127.0.0.1:3001',
+          changeOrigin: false,
+        },
+      },
+    },
     build: {
       chunkSizeWarningLimit: 1100,
       rollupOptions: {

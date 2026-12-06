@@ -3,6 +3,8 @@
  * تعريف كل مؤشر موضح في الرد حتى لا يُساء تفسيره.
  */
 import supabase from './db-client.js';
+import { splitClinicLogs, reminderOutcomeCounts } from '../engine/clinic/reminders.js';
+import { clinicDayKey, clinicTimezone } from '../engine/clinic/time.js';
 
 export default async function handler(req, res) {
   res.setHeader('Access-Control-Allow-Origin', '*');
@@ -36,19 +38,24 @@ export default async function handler(req, res) {
     const since = new Date(Date.now() - days * 86400_000).toISOString();
     const nowIso = new Date().toISOString();
 
-    const [appts, events, complaints, handoffs, calls, msgs, toolLogs] = await Promise.all([
+    const [appts, events, complaints, handoffs, calls, msgs, toolLogs, waChannels, numbers] = await Promise.all([
       supabase.from('clinic_appointments').select('id, status, starts_at, channel, patient_name, doctor_id, branch_id, service_id, created_at').eq('clinic_id', C),
       supabase.from('appointment_events').select('id, event_type, result, created_at, detail').eq('clinic_id', C).gte('created_at', since),
-      supabase.from('extension_operations').select('ref, status, subject, created_at').eq('organization_id', organizationId).eq('extension_code', 'clinic').ilike('subject', '%شكوى%').gte('created_at', since),
-      supabase.from('extension_operations').select('ref, status, subject, priority, created_at').eq('organization_id', organizationId).eq('extension_code', 'clinic').ilike('subject', '%تحويل%').gte('created_at', since),
+      // مطابقة دقيقة للنوع + نطاق العيادة (السجلات القديمة بلا clinic_id تبقى مرئية)
+      supabase.from('extension_operations').select('ref, status, subject, created_at').eq('organization_id', organizationId).eq('extension_code', 'clinic').eq('subject', 'شكوى مريض').or(`detail->>clinic_id.eq.${C},detail->>clinic_id.is.null`).gte('created_at', since),
+      supabase.from('extension_operations').select('ref, status, subject, priority, created_at').eq('organization_id', organizationId).eq('extension_code', 'clinic').like('subject', 'تحويل لموظف%').or(`detail->>clinic_id.eq.${C},detail->>clinic_id.is.null`).gte('created_at', since),
       supabase.from('calls').select('id, status, outcome, started_at, channel').eq('organization_id', organizationId).gte('started_at', since),
       supabase.from('whatsapp_messages').select('id, direction, timestamp').eq('organization_id', organizationId).gte('timestamp', since),
       supabase.from('extension_logs').select('id, action, result, created_at, extension_code').eq('organization_id', organizationId).eq('extension_code', 'clinic').gte('created_at', since),
+      supabase.from('whatsapp_channels').select('id, phone_number_id, ai_enabled, status').eq('organization_id', organizationId),
+      supabase.from('phone_numbers').select('id, number, status, provider').eq('organization_id', organizationId),
     ]);
 
     const all = appts.data || [];
-    const todayStr = new Date().toISOString().slice(0, 10);
-    const isToday = (a) => new Date(a.starts_at).toISOString().slice(0, 10) === todayStr;
+    // «اليوم» بتوقيت العيادة لا UTC — وإلا اختلط عدّ الليلة بمواعيد الغد
+    const tz = clinicTimezone(clinic.timezone);
+    const todayStr = clinicDayKey(new Date(), tz);
+    const isToday = (a) => clinicDayKey(a.starts_at, tz) === todayStr;
     const today = all.filter((a) => isToday(a) && ['confirmed', 'pending'].includes(a.status));
     const upcoming = all.filter((a) => new Date(a.starts_at) >= new Date() && ['confirmed', 'pending'].includes(a.status)).slice(0, 10);
     const pendingRequests = all.filter((a) => a.status === 'pending');
@@ -56,8 +63,10 @@ export default async function handler(req, res) {
     const confirmedCount = inWindow.filter((a) => ['confirmed', 'rescheduled', 'completed'].includes(a.status)).length;
     const cancelledCount = inWindow.filter((a) => a.status === 'cancelled').length;
     const failedEvents = (events.data || []).filter((e) => e.result === 'error' || e.event_type?.includes('failed'));
-    const opsOk = (toolLogs.data || []).filter((l) => l.result === 'success').length;
-    const opsAll = (toolLogs.data || []).length;
+    // التذكيرات تُسجّل في extension_logs لكنها ليست عمليات وكيل — لا تُحسب نجاحاً ولا فشلاً
+    const { agent: agentLogs, reminders: reminderLogs } = splitClinicLogs(toolLogs.data || []);
+    const opsOk = agentLogs.filter((l) => l.result === 'success').length;
+    const opsAll = agentLogs.length;
 
     return res.status(200).json({
       clinic,
@@ -70,12 +79,33 @@ export default async function handler(req, res) {
         open_handoffs: (handoffs.data || []).filter((h) => h.status === 'pending_staff'),
         recent_calls: (calls.data || []).slice(0, 5),
         recent_whatsapp: (msgs.data || []).slice(0, 5),
-        channel_status: {
-          voice: { configured: true, note: 'محرك الصوت يعمل — المكالمات تسجل فعلياً' },
-          whatsapp: { configured: false, note: 'بانتظار ربط قناة واتساب — لا تُرسل رسائل بعد' },
-          appointments_source: { configured: true, note: 'مصدر الحقيقة: جدول clinic_appointments داخلي' },
+        channel_status: (() => {
+          const wa = (waChannels.data || []).find((c) => c.ai_enabled) || null;
+          const nums = (numbers.data || []).filter((n) => n.number);
+          return {
+            voice: {
+              configured: nums.length > 0,
+              numbers: nums.length,
+              note: nums.length ? 'رقم صوتي مربوط بالشركة' : 'لا رقم صوتي مربوط — لا مكالمات واردة بعد',
+            },
+            whatsapp: {
+              configured: !!wa,
+              note: wa ? 'قناة واتساب مفعّلة للوكيل' : 'لا قناة واتساب مفعّلة — لا تُرسل رسائل بعد',
+            },
+            appointments_source: { configured: true, note: 'مصدر الحقيقة: جدول clinic_appointments داخلي' },
+          };
+        })(),
+        timezone: tz,
+        agent_activity: {
+          ops_total: opsAll,
+          ops_success: opsOk,
+          ops_failed: opsAll - opsOk,
+          failure_reasons: [...new Set(agentLogs.filter((l) => l.result !== 'success').map((l) => l.action))],
+          reminders: {
+            ...reminderOutcomeCounts(reminderLogs),
+            note: 'تذكيرات مواعيد مسجّلة — ليست عمليات وكيل، ولا تُحسب نجاحاً أو فشلاً',
+          },
         },
-        agent_activity: { ops_total: opsAll, ops_success: opsOk, ops_failed: opsAll - opsOk, failure_reasons: [...new Set((toolLogs.data || []).filter((l) => l.result !== 'success').map((l) => l.action))] },
       },
       analytics: {
         window_days: days,

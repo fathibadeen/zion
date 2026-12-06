@@ -262,7 +262,7 @@ async function main() {
   /* ---------------------------- إعدادات المزودين ---------------------------- */
   await supabase.from('provider_settings').insert([
     { organization_id: orgId, category: 'stt', provider: 'groq', model: 'whisper-large-v3-turbo', config: { language: 'ar', format: 'wav-16k-mono' }, is_active: true, status: 'simulated' },
-    { organization_id: orgId, category: 'llm', provider: 'groq', model: 'llama-3.3-70b-versatile', config: { temperature: 0.4, max_tokens: 220 }, is_active: true, status: 'simulated' },
+    { organization_id: orgId, category: 'llm', provider: 'groq', model: 'openai/gpt-oss-120b', config: { temperature: 0.4, max_tokens: 220 }, is_active: true, status: 'simulated' },
     { organization_id: orgId, category: 'tts', provider: 'groq', model: 'canopylabs/orpheus-arabic-saudi', config: { voice: 'lulwa', sentence_max_chars: 200 }, is_active: true, status: 'simulated' },
     { organization_id: orgId, category: 'vad', provider: 'silero', model: 'silero-vad-v5', config: { silence_timeout_ms: 700, min_speech_ms: 180 }, is_active: true, status: 'simulated' },
     { organization_id: orgId, category: 'telephony', provider: 'asterisk', model: 'ari-external-media', config: { app: 'sawti-engine', format: 'slin16', sample_rate: 16000 }, is_active: true, status: 'simulated' },

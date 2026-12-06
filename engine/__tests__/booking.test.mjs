@@ -23,14 +23,17 @@ function fakeDb() {
       not: (k, op, v) => clone((r) => String(r[k]) !== String(v)),
       contains: (k, v) => clone((r) => { const d = r[k]; return d && typeof d === 'object' ? JSON.stringify(d).includes(JSON.stringify(v).slice(1, -1)) : true; }),
       in: (k, arr) => clone((r) => (Array.isArray(arr) ? arr : []).map(String).includes(String(r[k]))),
-      order: () => c, range: () => c, limit: () => ({ then: (res) => res({ data: T(n).filter(match) }) }),
+      order: () => c, range: () => c,
+      // limit() في PostgREST الحقيقي يعيد builder يدعم maybeSingle/single — نطابق ذلك
+      limit: () => ({
+        then: (res) => res({ data: T(n).filter(match) }),
+        maybeSingle: () => ({ then: (res) => res({ data: T(n).filter(match)[0] || null }) }),
+        single: () => ({ then: (res) => res({ data: T(n).filter(match)[0] || null, error: null }) }),
+      }),
       then: (res) => res({ data: T(n).filter(match) }),
       maybeSingle: () => ({ then: (res) => res({ data: T(n).filter(match)[0] || null }) }),
       single: () => ({ then: (res) => res({ data: T(n).filter(match)[0] || null, error: null }) }),
     };
-    // limit() قد يُستدعى متسلسلاً (على نتيجة chain) — نعيد كائناً بthen
-    const origLimit = c.limit;
-    c.limit = () => ({ then: (res) => res({ data: T(n).filter(match) }) });
     // insert/update تعمل على الصفوف المطابقة
     c.insert = (row) => { const full = { id: ++seq, created_at: new Date().toISOString(), ...row }; T(n).push(full); return { select: () => ({ single: () => ({ then: (res) => res({ data: full, error: null }) }) }) }; };
     c.update = (patch) => { const rows = T(n).filter(match); rows.forEach((r) => Object.assign(r, patch, { updated_at: new Date().toISOString() })); return { select: () => ({ maybeSingle: () => ({ then: (res) => res({ data: rows[0] || null }) }) }), eq: () => c }; };
@@ -176,5 +179,53 @@ describe('إدارة المواعيد الفعلية', () => {
   test('حساب المتاح يستثني المحجوز فعلاً', () => {
     const slots = computeAvailableSlots({ businessHours: '09:00-11:00', slotMinutes: 60, bookedSlots: ['10:00'], date: 'غداً' });
     assert.deepEqual(slots.slots, ['09:00']);
+  });
+});
+
+/* الهوية ونطاق المستأجر في نواة العيادة المهيكلة (clinic_appointments) */
+describe('نواة العيادة: الهوية إلزامية والعزل بالنطاق', () => {
+  const seed = (overrides = {}) => {
+    const db = freshDb();
+    db._tables.clinics = [{ id: 'c-1', organization_id: ORG, name: 'عيادة الاختبار', display_name: 'عيادة الاختبار', permissions: {}, setup_completed: true }];
+    db._tables.clinic_appointments = [{
+      id: 'ap-1', organization_id: ORG, clinic_id: 'c-1', patient_phone: '0551234567', status: 'confirmed',
+      starts_at: '2026-12-10T07:00:00.000Z', ends_at: '2026-12-10T07:30:00.000Z', ...overrides,
+    }];
+    return db;
+  };
+
+  test('إلغاء بلا جوال مسجل → مرفوض ولا تُغيَّر الحالة', async () => {
+    const db = seed();
+    const r = await executeInternalTool({ extCode: 'clinic', toolName: 'appointment.cancel',
+      toolInput: { appointment_id: 'ap-1' }, ctx, supabase: db });
+    assert.equal(r.ok, false);
+    assert.equal(r.code, 'identity_required');
+    assert.equal(db._tables.clinic_appointments[0].status, 'confirmed', 'لم تتغير الحالة');
+  });
+
+  test('تعديل بلا جوال مسجل → مرفوض ولا يُغيَّر الوقت', async () => {
+    const db = seed();
+    const r = await executeInternalTool({ extCode: 'clinic', toolName: 'appointment.reschedule',
+      toolInput: { appointment_id: 'ap-1', new_date: '2026-12-11', new_time: '10:00' }, ctx, supabase: db });
+    assert.equal(r.ok, false);
+    assert.equal(r.code, 'identity_required');
+    assert.equal(db._tables.clinic_appointments[0].starts_at, '2026-12-10T07:00:00.000Z', 'لم يتغير الوقت');
+  });
+
+  test('موعد من شركة أخرى لا يُلغى بنفس clinic_id (عزل بالنطاق)', async () => {
+    const db = seed({ organization_id: '22222222-2222-2222-2222-222222222222' });
+    const r = await executeInternalTool({ extCode: 'clinic', toolName: 'appointment.cancel',
+      toolInput: { appointment_id: 'ap-1', patient_phone: '0551234567' }, ctx, supabase: db });
+    assert.equal(r.ok, false);
+    assert.equal(r.code, 'not_found');
+    assert.equal(db._tables.clinic_appointments[0].status, 'confirmed', 'لم تتغير حالة موعد شركة أخرى');
+  });
+
+  test('جوال مطابق → الإلغاء ينفَّذ فعلاً', async () => {
+    const db = seed();
+    const r = await executeInternalTool({ extCode: 'clinic', toolName: 'appointment.cancel',
+      toolInput: { appointment_id: 'ap-1', patient_phone: '0551234567' }, ctx, supabase: db });
+    assert.equal(r.ok, true, r.message || r.honest_reply);
+    assert.equal(db._tables.clinic_appointments[0].status, 'cancelled');
   });
 });

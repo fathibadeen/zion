@@ -34,6 +34,58 @@
     callId: null, phase: 'closed', busy: false, speaking: false, muted: false, ended: false,
     audioEl: null, mediaStream: null, recognition: null, recognitionActive: false,
     startedAt: 0, timerId: null, reconnectAttempts: 0,
+    _playCtx: null, _rtSession: null,
+  };
+
+  /* ================= مشغل صوت مدرج بلا فواصل (Web Audio) =================
+     كل مقطع يُجدوَل على ساعة الصوت عند نهاية سابقه مباشرة — لا انتظار لحدث
+     ended ثم إعادة فك ترميز (فواصل الاستماع المزعجة في النسخة السابقة). */
+  var player = {
+    nextAt: 0, sources: [],
+    ctx: function () {
+      var AC = window.AudioContext || window.webkitAudioContext;
+      if (!AC) return null;
+      if (!state._playCtx) { try { state._playCtx = new AC(); } catch (e) { return null; } }
+      if (state._playCtx.state === 'suspended') { try { state._playCtx.resume(); } catch (e) {} }
+      return state._playCtx;
+    },
+    push: function (base64, format) {
+      var ctx = this.ctx();
+      if (!ctx || !base64) return Promise.resolve();
+      var bin = atob(base64);
+      var bytes = new Uint8Array(bin.length);
+      for (var i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+      var self = this;
+      return new Promise(function (resolve) {
+        try {
+          ctx.decodeAudioData(bytes.buffer, function (audioBuf) {
+            var src = ctx.createBufferSource();
+            src.buffer = audioBuf;
+            src.connect(ctx.destination);
+            var at = Math.max(ctx.currentTime + 0.02, self.nextAt);
+            src.start(at);
+            self.nextAt = at + audioBuf.duration;
+            self.sources.push(src);
+            src.onended = function () {
+              self.sources = self.sources.filter(function (s) { return s !== src; });
+              resolve();
+            };
+          }, function () { resolve(); });
+        } catch (e) { resolve(); }
+      });
+    },
+    stop: function () {
+      this.sources.forEach(function (s) { try { s.onended = null; s.stop(); } catch (e) {} });
+      this.sources = [];
+      this.nextAt = 0;
+    },
+    waitIdle: function () {
+      var ctx = state._playCtx;
+      if (!ctx) return Promise.resolve();
+      var remain = this.nextAt - ctx.currentTime;
+      if (remain <= 0.03 && !this.sources.length) return Promise.resolve();
+      return new Promise(function (resolve) { setTimeout(resolve, Math.max(0, remain * 1000) + 40); });
+    },
   };
 
   /* ================= CSS — مضغوط ومتوازن ================= */
@@ -206,6 +258,12 @@
     row.appendChild(d);
     el.body.appendChild(row);
     el.body.scrollTop = el.body.scrollHeight;
+    return body; // يُستخدم لتحديث نص الوكيل أثناء البث جملةً جملة
+  }
+  function appendText(node, text) {
+    if (!node || !text) return;
+    node.textContent = (node.textContent ? node.textContent + ' ' : '') + text;
+    el.body.scrollTop = el.body.scrollHeight;
   }
   function setPhase(p, text) {
     state.phase = p;
@@ -230,6 +288,7 @@
   /* ================= إدارة الموارد (منع التسريب) ================= */
   function cleanup() {
     // الصوت
+    player.stop();
     if (state.audioEl) { try { state.audioEl.pause(); state.audioEl.src = ''; } catch (e) {} state.audioEl = null; }
     // MediaStream — إيقاف كل track
     if (state.mediaStream) {
@@ -248,6 +307,7 @@
     stopTimer();
     state.callId = null; state.busy = false; state.speaking = false; state.ended = true;
     state.reconnectAttempts = 0; state.ended = false;
+    state._rtSession = null;
   }
 
   /* ================= الميكروفون المستمر (getUserMedia + VAD) ================= */
@@ -377,37 +437,14 @@
     setPhase(interrupted ? 'connected' : 'thinking', interrupted ? strings.listening : strings.thinking);
     stopListening(); // أوقف الاستماع أثناء التفكير (يُفك عند بدء النطق)
 
-    api('/api/widget/public', {
-      token: token, action: 'turn', call_id: state.callId, utterance: text,
-      interrupted: interrupted,
-      speech_duration_ms: durationMs,
-      energy: energy,
-      is_final: true,
-      noise_floor: state._noiseFloor,
-    })
-      .then(function (res) {
-        el.typing.classList.remove('on');
-        state.busy = false;
-        if (res.error) { showError(res.error); startListening(); return; }
-        // المحرك أسقط الدورة (صدى/تردد/ليست مقاطعة حقيقية) — لا رسالة، والمكالمة تستمر
-        if (res.dropped) {
-          if (interrupted) msg('user', text + ' — تجاهلها المحرك (' + (res.reason || '') + ')');
-          startListening();
-          return;
-        }
-        // مقاطعة مؤكدة من المحرك: أوقف صوت الوكيل فوراً وأفرغ طابور النطق
-        if (interrupted && window.speechSynthesis) {
-          try { window.speechSynthesis.cancel(); } catch (e) {}
-        }
-        msg('agent', res.reply);
-        state.agentSpeaking = true;
-        setPhase('speaking', strings.speaking);
-        // منع الصدى: نوقف التعرف الزيون تماماً أثناء نطق الوكيل — Web Speech يسمع
-        // صوت المتصفح فيرى "رد الوكيل" كلاماً للمتصل فيرد الوكيل على نفسه.
-        // المقاطعة الحقيقية متاحة عبر زر الكتم/الإيقاف وبعد انتهاء النطق مباشرة.
-        stopListening();
-        speak(res.reply).then(function () { afterAgentSpeech(); }).catch(function () { afterAgentSpeech(); });
-      })
+    // مقاطعة مؤكدة محلياً: أوقف ما يُنطق الآن قبل إرسال الطلب
+    if (interrupted) {
+      player.stop();
+      if (window.speechSynthesis) { try { window.speechSynthesis.cancel(); } catch (e) {} }
+    }
+
+    // المسار المتدفق أولاً: أول جملة تُنطَق فور اكتمالها لا بعد الرد كامل
+    streamTurn(text, { interrupted: interrupted, durationMs: durationMs, energy: energy, retry: opts.retry })
       .catch(function (err) {
         el.typing.classList.remove('on');
         state.busy = false;
@@ -425,6 +462,121 @@
           startListening(); // نستمر بالاستماع بلا انهيار الجلسة
         }
       });
+  }
+
+  /* ================= دورة متدفقة NDJSON (صوت + نص جملةً جملة) ================= */
+  function streamTurn(text, o) {
+    var payload = {
+      token: token, action: 'stream', call_id: state.callId, utterance: text,
+      realtime_session_id: state._rtSession,
+      interrupted: Boolean(o.interrupted),
+      speech_duration_ms: o.durationMs,
+      energy: o.energy,
+      is_final: true,
+      noise_floor: state._noiseFloor,
+      stt_source: 'website-widget',
+    };
+    return fetch(BASE + '/api/widget/public', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload),
+    }).then(function (res) {
+      // خادم لا يعرف البث (نشر قديم/خطأ طلب) → الدورة الدفعية الاحتياطية
+      if (res.status === 400 || res.status === 404 || res.status === 405 || !res.body) return batchTurn(text, o);
+      if (!res.ok) throw new Error('stream ' + res.status);
+      var reader = res.body.getReader();
+      var dec = new TextDecoder();
+      var buf = '';
+      var live = null;      // عنصر نص الرد الجاري — يُحدَّث مع كل جملة
+      var sawAudio = false;
+      var errored = null;
+      var interrupted = false;
+
+      function handle(ev) {
+        if (ev.type === 'session') { if (ev.realtime_session_id) state._rtSession = ev.realtime_session_id; return; }
+        if (ev.type === 'state' || ev.type === 'metrics' || ev.type === 'pipeline' || ev.type === 'segment') return;
+        if (ev.type === 'audio') {
+          sawAudio = true;
+          if (ev.audio_base64) player.push(ev.audio_base64, ev.format);
+          if (ev.text) {
+            if (!live) {
+              live = msg('agent', ev.text);
+              el.typing.classList.remove('on');
+              state.agentSpeaking = true;
+              setPhase('speaking', strings.speaking);
+              stopListening(); // منع الصدى: لا استماع أثناء نطق الوكيل
+            } else appendText(live, ev.text);
+          }
+        } else if (ev.type === 'done') {
+          if (ev.error) errored = ev.error;
+          if (!live && ev.reply) { msg('agent', ev.reply); }
+        } else if (ev.type === 'interrupted') {
+          interrupted = true;
+          player.stop();
+        } else if (ev.type === 'error') {
+          errored = ev.message || 'خطأ في المحرك';
+        }
+      }
+
+      function pump() {
+        return reader.read().then(function (r) {
+          if (r.done) return;
+          buf += dec.decode(r.value, { stream: true });
+          var i;
+          while ((i = buf.indexOf('\n')) >= 0) {
+            var line = buf.slice(0, i).trim();
+            buf = buf.slice(i + 1);
+            if (!line) continue;
+            try { handle(JSON.parse(line)); } catch (e) { /* سطر غير مكتمل */ }
+          }
+          return pump();
+        });
+      }
+
+      return pump().then(function () {
+        el.typing.classList.remove('on');
+        state.busy = false;
+        state.reconnectAttempts = 0;
+        if (errored) showError(String(errored).slice(0, 140));
+        return player.waitIdle();
+      }).then(function () {
+        if (!sawAudio && !live) startListening();
+        afterAgentSpeech();
+      });
+    }).catch(function (err) {
+      // فشل شبكي قبل بدء البث → ارمه للأعلى (يعيد turn المحاولة)
+      el.typing.classList.remove('on');
+      state.busy = false;
+      throw err;
+    });
+  }
+
+  /* ================= دورة دفعية احتياطية (عقد /api/widget/public القديم) ================= */
+  function batchTurn(text, o) {
+    return api('/api/widget/public', {
+      token: token, action: 'turn', call_id: state.callId, utterance: text,
+      interrupted: Boolean(o.interrupted),
+      speech_duration_ms: o.durationMs,
+      energy: o.energy,
+      is_final: true,
+      noise_floor: state._noiseFloor,
+    }).then(function (res) {
+      el.typing.classList.remove('on');
+      state.busy = false;
+      if (res.error) { showError(res.error); startListening(); return; }
+      if (res.dropped) {
+        if (o.interrupted) msg('user', text + ' — تجاهلها المحرك (' + (res.reason || '') + ')');
+        startListening();
+        return;
+      }
+      if (o.interrupted && window.speechSynthesis) { try { window.speechSynthesis.cancel(); } catch (e) {} }
+      msg('agent', res.reply);
+      state.agentSpeaking = true;
+      setPhase('speaking', strings.speaking);
+      stopListening();
+      var chunks = (res.chunks && res.chunks.length) ? res.chunks : [res.reply];
+      var chain = Promise.resolve();
+      chunks.forEach(function (c) { chain = chain.then(function () { return speak(c); }); });
+      return chain.then(function () { afterAgentSpeech(); });
+    });
   }
 
   /* استئناف الاستماع بعد نطق الوكيل — بتأخير 350ms يقصّ الذيل الزيون للـTTS
@@ -446,14 +598,8 @@
       body: JSON.stringify({ token: token, text: text }),
     }).then(function (r) { return r.json(); }).then(function (v) {
       if (v.audio_base64 && v.audio_base64.length > 500) {
-        // صوت حقيقي من Groq
-        return new Promise(function (resolve) {
-          var audio = new Audio('data:audio/' + (v.format || 'wav') + ';base64,' + v.audio_base64);
-          state.audioEl = audio;
-          audio.onended = resolve;
-          audio.onerror = resolve;
-          audio.play().catch(resolve);
-        });
+        // صوت حقيقي من Groq — جدولة بلا فواصل وحفظ المراجع للتنظيف
+        return player.push(v.audio_base64, v.format);
       }
       // fallback: صوت المتصفح (Speech Synthesis ar-SA)
       return browserSpeak(text);
@@ -526,6 +672,7 @@
       .then(function (res) {
         if (res.error || !res.call_id) throw new Error(res.error || 'فشل البدء');
         state.callId = res.call_id;
+        state._rtSession = res.realtime_session_id || null; // جلسة محرك مُهيأة مسبقًا
         state.busy = false;
         startTimer();
         setPhase('connected', strings.connected);

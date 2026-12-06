@@ -75,7 +75,7 @@ export default withAdmin(['super_admin', 'finance_manager', 'admin'], async (req
     providers: {
       stt: { requests: sttRequests, minutes: Number(byType.stt_minutes.toFixed(1)), cost: Number((records || []).filter((r) => r.usage_type === 'stt_minutes').reduce((s, r) => s + r.estimated_cost, 0).toFixed(2)), failure_rate: 0 },
       tts: { requests: ttsRequests, characters: Math.round(byType.tts_characters), cost: Number((records || []).filter((r) => r.usage_type === 'tts_characters').reduce((s, r) => s + r.estimated_cost, 0).toFixed(2)), failure_rate: 0 },
-      llm: { model: 'llama-3.3-70b-versatile', requests: llmRequests, tokens: Math.round(byType.llm_tokens), cost: Number((records || []).filter((r) => r.usage_type === 'llm_tokens').reduce((s, r) => s + r.estimated_cost, 0).toFixed(2)) },
+      llm: { model: 'openai/gpt-oss-120b', requests: llmRequests, tokens: Math.round(byType.llm_tokens), cost: Number((records || []).filter((r) => r.usage_type === 'llm_tokens').reduce((s, r) => s + r.estimated_cost, 0).toFixed(2)) },
     },
     by_provider: Object.values(byProvider).map((p) => ({ provider: p.provider, cost: Number(p.cost.toFixed(2)), requests: p.requests, types: [...p.types] })).sort((a, b) => b.cost - a.cost),
     by_organization: Object.values(byOrg).map((o) => ({

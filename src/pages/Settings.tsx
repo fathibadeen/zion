@@ -58,7 +58,7 @@ export default function Settings() {
 
 const CATEGORY_META: Record<string, { label: string; desc: string; models: string[] }> = {
   stt: { label: 'التعرف على الكلام (STT)', desc: 'تحويل كلام المتصل إلى نص', models: ['whisper-large-v3-turbo', 'whisper-large-v3'] },
-  llm: { label: 'الذكاء الاصطناعي (LLM)', desc: 'فهم الطلب وتوليد الردود', models: ['llama-3.3-70b-versatile', 'llama-3.1-8b-instant'] },
+  llm: { label: 'الذكاء الاصطناعي (LLM)', desc: 'فهم الطلب وتوليد الردود', models: ['openai/gpt-oss-120b', 'openai/gpt-oss-20b', 'qwen/qwen3.8-27b'] },
   tts: { label: 'توليد الصوت (TTS)', desc: 'تحويل الرد إلى صوت سعودي', models: ['canopylabs/orpheus-arabic-saudi'] },
   vad: { label: 'كشف النشاط الصوتي (VAD)', desc: 'تحديد بداية ونهاية الكلام والمقاطعة', models: ['silero-vad-v5', 'energy-vad'] },
   telephony: { label: 'الاتصالات', desc: 'Asterisk ARI + External Media', models: ['ari-external-media'] },

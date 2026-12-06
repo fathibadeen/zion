@@ -11,16 +11,16 @@ export default function WorkspaceDispatcher() {
   const orgId = activeOrg?.id;
   const navigate = useNavigate();
 
+  /* التوجيه بالقالب الفعلي: وجود عيادة مهيكلة يحسم الوجهة قبل أي إعداد لوجستيات */
   const { data, isLoading } = useQuery({
     queryKey: ['workspace-detect', orgId],
-    queryFn: () => api<any>(`/api/logistics?view=workspace&organization_id=${orgId}`),
+    queryFn: () => api<any>(`/api/clinic?view=workspace&organization_id=${orgId}`),
     enabled: !!orgId,
   });
 
   useEffect(() => {
     if (isLoading || !data) return;
-    if (data?.data_source?.configured || data?.settings) navigate('/app/logistics', { replace: true });
-    else navigate('/app/clinic', { replace: true });
+    navigate(data?.clinic ? '/app/clinic' : '/app/logistics', { replace: true });
   }, [data, isLoading, navigate]);
 
   return (

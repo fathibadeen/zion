@@ -1,12 +1,18 @@
 /**
- * Appointment Reminders & Confirmations — مهمة مجدولة كل 15 دقيقة.
- * تُنشئ سجلات تذكير حقيقية (idempotent) — والإرسال عبر واتساب يبدأ
- * فعلياً عند تفعيل قناة WhatsApp للشركة (بلا ادعاء إرسال بلا قناة).
+ * Appointment Reminders — مهمة مجدولة كل 15 دقيقة.
+ *
+ * تُحدد المواعيد المستحقة للتذكير من مصدر الحقيقة الموحد (clinic_appointments)
+ * ومن حجوزات extension_operations القديمة (احتياط)، وتُسجّل تذكيراً واحداً
+ * لكل مرجع بلا تكرار (idempotency عبر external_ref).
+ *
+ * صدق تشغيلي: هذه المهمة لا ترسل رسالة WhatsApp بنفسها — تكتب سجلاً بحالة
+ * 'queued' أو 'awaiting_channel' وبتفصيل dispatch:'not_sent'. لا 'success' بلا إرسال.
  */
 import supabase from '../db-client.js';
-
-const REMINDER_HOURS_DEFAULT = 2;
-const LOOKAHEAD_HOURS = 48;
+import {
+  REMINDER_ACTION, LOOKAHEAD_HOURS, CLINIC_REMINDER_STATUSES, CANCELLED_STATUSES,
+  collectClinicReminders, collectLegacyReminders, reminderLogRow, reminderHours,
+} from '../../engine/clinic/reminders.js';
 
 export default async function handler(req, res) {
   res.setHeader('Access-Control-Allow-Origin', '*');
@@ -26,52 +32,89 @@ export default async function handler(req, res) {
   try {
     const now = new Date();
     const horizon = new Date(now.getTime() + LOOKAHEAD_HOURS * 3600_000);
-    const { data: bookings } = await supabase.from('extension_operations')
-      .select('id, organization_id, ref, customer_name, customer_phone, status, detail, scheduled_at, channel')
+
+    /* 1) مصدر الحقيقة: مواعيد العيادة */
+    const { data: appointments, error: apptError } = await supabase.from('clinic_appointments')
+      .select('id, organization_id, clinic_id, patient_phone, status, starts_at, channel')
+      .in('status', CLINIC_REMINDER_STATUSES)
+      .gte('starts_at', now.toISOString())
+      .lte('starts_at', horizon.toISOString())
+      .not('patient_phone', 'is', null)
+      .limit(500);
+    if (apptError) throw new Error('تعذّرت قراءة مواعيد العيادات: ' + apptError.message);
+
+    /* 2) احتياط: حجوزات extension_operations (بلا ادعاء أنها المصدر) */
+    const { data: bookings, error: bookingError } = await supabase.from('extension_operations')
+      .select('id, organization_id, ref, customer_phone, status, detail, scheduled_at, channel')
       .eq('extension_code', 'booking')
-      .neq('status', 'canceled')
+      .not('status', 'in', `(${CANCELLED_STATUSES.join(',')})`)
       .not('scheduled_at', 'is', null)
       .gte('scheduled_at', now.toISOString())
       .lte('scheduled_at', horizon.toISOString())
       .limit(500);
+    if (bookingError) throw new Error('تعذّرت قراءة الحجوزات: ' + bookingError.message);
 
-    let created = 0, awaitingChannel = 0, skipped = 0;
-    for (const b of bookings || []) {
-      const reminderHours = Number(b.detail?.reminder_hours) || REMINDER_HOURS_DEFAULT;
-      const apptTime = new Date(b.scheduled_at).getTime();
-      const dueAt = apptTime - reminderHours * 3600_000;
-      if (dueAt > now.getTime() + 15 * 60 * 1000) { skipped += 1; continue; }
-      const { data: existing } = await supabase.from('extension_logs')
-        .select('id').eq('organization_id', b.organization_id)
-        .eq('action', 'appointment.reminder_sent')
-        .eq('external_ref', b.ref).limit(1);
-      if (existing && existing.length) { skipped += 1; continue; }
-      const { data: waChannel } = await supabase.from('whatsapp_channels')
-        .select('id').eq('organization_id', b.organization_id).eq('ai_enabled', true).limit(1).maybeSingle();
-      const channelReady = Boolean(waChannel);
-      await supabase.from('extension_logs').insert({
-        organization_id: b.organization_id,
-        extension_code: 'booking', agent_id: null, channel: b.channel || 'phone',
-        action: 'appointment.reminder_sent',
-        result: channelReady ? 'success' : 'awaiting_channel',
-        // (PART 5) خصوصية صحية: السجلات التشغيلية تخزن المرجع والقناة فقط —
-        // الاسم والجوال يُقنّعان (لا يُكشفان) في سجلات المراقبة/التشغيل.
-        detail: {
-          booking_ref: b.ref,
-          phone_masked: b.customer_phone ? b.customer_phone.replace(/\d(?=\d{2})/g, '•') : null,
-          appointment_at: b.scheduled_at, reminder_hours: reminderHours,
-          reminder_type: b.status === 'pending' ? 'confirmation_request' : 'reminder',
-          // نص الرسالة يُبنى عند الإرسال الفعلي فقط (يحتفظ بالاسم للمريض نفسه، لا يُنشر في السجل)
-          message_preview: (b.status === 'pending' ? 'تأكيد حجز ' : 'تذكير موعد ') + b.ref,
-        },
-        external_ref: b.ref,
+    const orgIds = [...new Set([...(appointments || []), ...(bookings || [])].map((r) => r.organization_id).filter(Boolean))];
+    if (!orgIds.length) {
+      return res.status(200).json({
+        ok: true, now: now.toISOString(), organizations: 0,
+        scanned: { clinic_appointments: 0, legacy_bookings: 0 },
+        reminder_records: { clinic: 0, legacy_booking: 0 }, queued: 0, awaiting_channel: 0,
+        note: 'لا مواعيد داخل النافذة — لم يُسجَّل شيء.',
       });
-      if (channelReady) created += 1; else awaitingChannel += 1;
     }
+
+    /* 3) القنوات المفعّلة + إعدادات التذكير + السجلات السابقة (كلها دفعة واحدة) */
+    const [{ data: channels }, { data: settings }, { data: logged }] = await Promise.all([
+      supabase.from('whatsapp_channels').select('organization_id').in('organization_id', orgIds).eq('ai_enabled', true),
+      supabase.from('extension_settings')
+        .select('organization_id, extension_code, config').in('organization_id', orgIds)
+        .in('extension_code', ['clinic', 'booking']),
+      supabase.from('extension_logs').select('external_ref')
+        .eq('action', REMINDER_ACTION).in('organization_id', orgIds)
+        .gte('created_at', new Date(now.getTime() - 7 * 86400_000).toISOString()),
+    ]);
+
+    const channelReadyOrgs = new Set((channels || []).map((c) => c.organization_id));
+    const existingRefs = new Set((logged || []).map((l) => l.external_ref).filter(Boolean));
+    const hoursByOrg = new Map();
+    for (const s of settings || []) {
+      const h = reminderHours(s.config?.reminder_hours);
+      // إعداد العيادة أولى من إعداد الحجز القديم
+      if (!hoursByOrg.has(s.organization_id) || s.extension_code === 'clinic') hoursByOrg.set(s.organization_id, h);
+    }
+    const hoursFor = (row) => hoursByOrg.get(row.organization_id);
+
+    /* 4) الاختيار ثم الكتابة (مرة واحدة لكل مرجع) */
+    const clinic = collectClinicReminders({ appointments: appointments || [], now, existingRefs, hoursFor });
+    const legacy = collectLegacyReminders({ bookings: bookings || [], now, existingRefs, hoursFor });
+    const items = [...clinic.items, ...legacy.items];
+
+    let queued = 0;
+    let awaitingChannel = 0;
+    if (items.length) {
+      const rows = items.map((item) => {
+        const channelReady = channelReadyOrgs.has(item.organization_id);
+        if (channelReady) queued += 1; else awaitingChannel += 1;
+        return reminderLogRow(item, { channelReady, now });
+      });
+      const { error: insertError } = await supabase.from('extension_logs').insert(rows);
+      if (insertError) throw new Error('تعذّر تسجيل التذكيرات: ' + insertError.message);
+    }
+
     return res.status(200).json({
-      ok: true, scanned: (bookings || []).length, reminders_logged: created,
-      awaiting_channel: awaitingChannel, not_due_yet: skipped,
-      note: 'تُنشأ سجلات التذكير فعلياً — الإرسال عبر واتساب يبدأ عند تفعيل قناة WhatsApp للشركة.',
+      ok: true,
+      now: now.toISOString(),
+      organizations: orgIds.length,
+      scanned: { clinic_appointments: (appointments || []).length, legacy_bookings: (bookings || []).length },
+      reminder_records: { clinic: clinic.items.length, legacy_booking: legacy.items.length },
+      queued,
+      awaiting_channel: awaitingChannel,
+      skipped: {
+        clinic: clinic.skipped,
+        legacy_booking: legacy.skipped,
+      },
+      note: 'تُسجَّل التذكيرات المستحقة مرة واحدة لكل موعد. لا يُدّعى إرسال WhatsApp: الإرسال يبدأ عند تفعيل قناة الشركة ومعالجة قائمة الانتظار.',
     });
   } catch (err) {
     console.error('reminders error:', err);

@@ -5,7 +5,13 @@ for (const l of readFileSync('.env', 'utf8').split('\n')) {
   if (m) env[m[1]] = m[2].trim().replace(/^["']|["']$/g, '');
 }
 const { createClient } = await import('@supabase/supabase-js');
-const sb = createClient(env.VITE_SUPABASE_URL, env.NEXT_PUBLIC_SUPABASE_ANON_KEY);
+const SUPABASE_URL = env.SUPABASE_URL || env.VITE_SUPABASE_URL;
+const SUPABASE_KEY = env.SUPABASE_SERVICE_ROLE_KEY;
+if (!SUPABASE_URL || !SUPABASE_KEY) {
+  console.error('SUPABASE_URL و SUPABASE_SERVICE_ROLE_KEY مطلوبان في .env (لا يُستخدم مفتاح anon)');
+  process.exit(1);
+}
+const sb = createClient(SUPABASE_URL, SUPABASE_KEY, { auth: { persistSession: false } });
 
 const T = (code, sector, sector_en, name_ar, tagline, vision, use_cases, extensions, kpis, from, to, persona, greeting, voice, faqs, profile) => ({
   code, sector, sector_en, name_ar, tagline,
@@ -174,12 +180,35 @@ const templates = [
 
 let i = 1;
 const rows = templates.map(t => ({ ...t, sort_order: i++ }));
-const del = await sb.from('sector_templates').delete().neq('code', '__none__')
-const ins = await sb.from('sector_templates').insert(rows).select('code')
+// upsert على code — لا حذف لكل الصفوف (البذر لا يمسّ تعديلات المستخدم)
+const ins = await sb.from('sector_templates').upsert(rows, { onConflict: 'code' }).select('code')
 const data = ins.data
 const error = ins.error;
 if (error) { console.error('ERROR:', error.message); process.exit(1); }
 console.log('sector_templates seeded:', (data || []).length);
+
+// الباقات — الرموز التي يستخدمها api/billing.js (starter افتراضيًا للتجربة)
+const plans = [
+  { code: 'starter', name: 'البداية', price_monthly: 299, price_yearly: 2990, currency: 'SAR',
+    included_minutes: 300, max_agents: 1, max_users: 3, max_integrations: 2, knowledge_limit_mb: 50,
+    features: ['وكيل صوتي واحد', '300 دقيقة مكالمات شهريًا', 'واتساب + مكالمات', 'تقارير أساسية'],
+    is_active: true, sort_order: 1, notes: 'مناسبة للتجربة وأول وكيل' },
+  { code: 'growth', name: 'النمو', price_monthly: 799, price_yearly: 7990, currency: 'SAR',
+    included_minutes: 1200, max_agents: 3, max_users: 10, max_integrations: 10, knowledge_limit_mb: 200,
+    features: ['3 وكلاء', '1200 دقيقة شهريًا', 'كل القنوات', 'التكاملات والقوالب', 'تذكيرات المواعيد'],
+    is_active: true, sort_order: 2, notes: '' },
+  { code: 'pro', name: 'الاحترافية', price_monthly: 1499, price_yearly: 14990, currency: 'SAR',
+    included_minutes: 3000, max_agents: 5, max_users: 25, max_integrations: 25, knowledge_limit_mb: 500,
+    features: ['5 وكلاء', '3000 دقيقة شهريًا', 'أتمتة العمليات', 'مساحات عمل متعددة', 'دعم أولوية'],
+    is_active: true, sort_order: 3, notes: '' },
+  { code: 'enterprise', name: 'المؤسسات', price_monthly: 4999, price_yearly: 49990, currency: 'SAR',
+    included_minutes: 10000, max_agents: 20, max_users: 100, max_integrations: 100, knowledge_limit_mb: 2000,
+    features: ['وكلاء غير محدودين عمليًا', '10000 دقيقة شهريًا', 'SIP/PBX خاص', 'اتفاقية خدمة', 'مدير حساب'],
+    is_active: true, sort_order: 4, notes: 'قابلة للتخصيص بالعقد' },
+];
+const pRes = await sb.from('plans').upsert(plans, { onConflict: 'code' }).select('code');
+if (pRes.error) { console.error('PLANS ERROR:', pRes.error.message); process.exit(1); }
+console.log('plans seeded:', (pRes.data || []).length);
 
 // إعدادات الفوترة والدعم
 const settings = [
@@ -197,14 +226,11 @@ const settings = [
   { key: 'support_hours', value: 'السبت–الخميس، 9 صباحاً–6 مساءً بتوقيت الرياض', category: 'support' },
   { key: 'support_sla', value: 'أول رد خلال ساعة عمل واحدة', category: 'support' },
 ];
+// إعدادات الفوترة والدعم — تُضاف إن كانت غائبة فقط (لا تُطمس مفاتيح مضبوطة)
 for (const row of settings) {
   const existing = await sb.from('platform_settings').select('id').eq('key', row.key).maybeSingle();
-  if (existing.data) {
-    const up = await sb.from('platform_settings').update({ value: row.value, category: row.category }).eq('id', existing.data.id);
-    if (up.error) { console.error('SETTINGS UPDATE ERROR:', up.error.message); process.exit(1); }
-  } else {
-    const ins = await sb.from('platform_settings').insert(row);
-    if (ins.error) { console.error('SETTINGS INSERT ERROR:', ins.error.message); process.exit(1); }
-  }
+  if (existing.data) { console.log('settings موجود مسبقًا — لم يُمسّ:', row.key); continue; }
+  const ins = await sb.from('platform_settings').insert(row);
+  if (ins.error) { console.error('SETTINGS INSERT ERROR:', ins.error.message); process.exit(1); }
 }
 console.log('billing+support settings seeded:', settings.length);

@@ -98,8 +98,8 @@ export default async function handler(req, res) {
         supabase.from('clinic_patients').select('id, full_name, phone, internal_id, consents, created_at').eq('clinic_id', C).order('created_at', { ascending: false }).limit(50),
         supabase.from('clinic_appointments').select('*').eq('clinic_id', C).order('starts_at', { ascending: true }).limit(100),
         supabase.from('appointment_events').select('*').eq('clinic_id', C).order('created_at', { ascending: false }).limit(50),
-        supabase.from('extension_operations').select('ref, status, subject, created_at, detail').eq('organization_id', organizationId).eq('extension_code', 'clinic').ilike('subject', '%شكوى%').order('created_at', { ascending: false }).limit(20),
-        supabase.from('extension_operations').select('ref, status, subject, priority, created_at, detail').eq('organization_id', organizationId).eq('extension_code', 'clinic').ilike('subject', '%تحويل%').order('created_at', { ascending: false }).limit(20),
+        supabase.from('extension_operations').select('ref, status, subject, created_at, detail').eq('organization_id', organizationId).eq('extension_code', 'clinic').eq('subject', 'شكوى مريض').or(`detail->>clinic_id.eq.${C},detail->>clinic_id.is.null`).order('created_at', { ascending: false }).limit(20),
+        supabase.from('extension_operations').select('ref, status, subject, priority, created_at, detail').eq('organization_id', organizationId).eq('extension_code', 'clinic').like('subject', 'تحويل لموظف%').or(`detail->>clinic_id.eq.${C},detail->>clinic_id.is.null`).order('created_at', { ascending: false }).limit(20),
         supabase.from('calls').select('id, started_at, status, direction, outcome, duration_seconds, channel').eq('organization_id', organizationId).eq('channel', 'phone').order('started_at', { ascending: false }).limit(8),
         supabase.from('whatsapp_messages').select('id, conversation_id, direction, body, timestamp').eq('organization_id', organizationId).order('timestamp', { ascending: false }).limit(8),
       ]);
@@ -164,34 +164,75 @@ export default async function handler(req, res) {
       }
 
       const C = clinic.id;
-      const replace = async (table, rows) => {
+      /**
+       * حفظ صفوف خطوة: upsert تفاضلي يحافظ على معرّفات الصفوف القائمة.
+       * لا نحذف كل الصفوف ثم نعيد إدراجها — لأن ذلك يفصل المواعيد عن
+       * طبيبها/فرعها/خدمتها (branch_id/doctor_id/service_id تصبح معلقة).
+       * المطابقة: id إن أرسله العميل، وإلا الاسم (مفتاح طبيعي داخل العيادة).
+       */
+      const saveRows = async (table, rows, fields) => {
         if (!Array.isArray(rows)) return null;
-        await supabase.from(table).delete().eq('clinic_id', C);
-        if (!rows.length) return { count: 0 };
-        const payload = rows.filter(Boolean).map((r) => ({ id: randomUUID(), ...r, organization_id: organizationId, clinic_id: C }));
-        const { error } = await supabase.from(table).insert(payload);
-        if (error) throw new Error('فشل حفظ ' + table + ': ' + error.message);
-        return { count: payload.length };
+        const { data: existing, error: readError } = await supabase.from(table)
+          .select('id, name').eq('clinic_id', C).eq('organization_id', organizationId);
+        if (readError) throw new Error('تعذّر قراءة ' + table + ': ' + readError.message);
+        const byId = new Map((existing || []).map((r) => [r.id, r]));
+        const byName = new Map((existing || []).map((r) => [String(r.name || '').trim().toLowerCase(), r]));
+        const kept = new Set();
+        const toInsert = [];
+        let updated = 0;
+        for (const row of rows) {
+          if (!row) continue;
+          const clean = {};
+          for (const f of fields) if (row[f] !== undefined) clean[f] = row[f];
+          if (!Object.keys(clean).length) continue;
+          const norm = String(clean.name || '').trim().toLowerCase();
+          const match = (row.id && byId.get(row.id)) || (norm ? byName.get(norm) : null);
+          if (match && !kept.has(match.id)) {
+            const { error } = await supabase.from(table).update(clean)
+              .eq('id', match.id).eq('clinic_id', C).eq('organization_id', organizationId);
+            if (error) throw new Error('تعذّر تحديث ' + table + ': ' + error.message);
+            kept.add(match.id);
+            updated += 1;
+          } else {
+            toInsert.push({ id: randomUUID(), ...clean, organization_id: organizationId, clinic_id: C });
+          }
+        }
+        const removed = [...byId.keys()].filter((id) => !kept.has(id));
+        if (removed.length) {
+          // حذف صريح فقط لما أزاله المستخدم — وفشل الحذف يُبلّغ به بوضوح (لا حذف صامت مرتبط)
+          const { error } = await supabase.from(table).delete()
+            .in('id', removed).eq('clinic_id', C).eq('organization_id', organizationId);
+          if (error) throw new Error('تعذّر حذف سجلات مرتبطة في ' + table + ' (' + error.message + ') — أزل الارتباط أولاً');
+        }
+        if (toInsert.length) {
+          const { error } = await supabase.from(table).insert(toInsert);
+          if (error) throw new Error('فشل حفظ ' + table + ': ' + error.message);
+        }
+        return { count: kept.size + toInsert.length, inserted: toInsert.length, updated, deleted: removed.length };
       };
 
-      if (step === 2 && branches) await replace('clinic_branches', branches.filter((b) => b.name).map((b) => ({
+      if (step === 2 && branches) await saveRows('clinic_branches', branches.filter((b) => b.name).map((b) => ({
+        ...(b.id ? { id: b.id } : {}),
         name: b.name, city: b.city || null, address: b.address || null, maps_url: b.maps_url || null, phone: b.phone || null,
         working_hours: b.working_hours || null, breaks: b.breaks || null, holidays: b.holidays || null, is_active: b.is_active !== false,
-      })));
-      if (step === 3 && doctors) await replace('clinic_doctors', doctors.filter((d) => d.name).map((d) => ({
+      })), FIELDS.branches);
+      if (step === 3 && doctors) await saveRows('clinic_doctors', doctors.filter((d) => d.name).map((d) => ({
+        ...(d.id ? { id: d.id } : {}),
         name: d.name, title: d.title || null, specialty: d.specialty || null, subspecialty: d.subspecialty || null, bio: d.bio || null,
         branch_id: d.branch_id || null, bookable: d.bookable !== false, schedule: d.schedule || null, is_active: d.is_active !== false,
-      })));
-      if (step === 4 && services) await replace('clinic_services', services.filter((s) => s.name).map((s) => ({
+      })), FIELDS.doctors);
+      if (step === 4 && services) await saveRows('clinic_services', services.filter((s) => s.name).map((s) => ({
+        ...(s.id ? { id: s.id } : {}),
         department: s.department || null, name: s.name, description: s.description || null, specialty: s.specialty || null,
         duration_minutes: s.duration_minutes || 30, price: s.price ?? null, price_type: s.price_type || 'fixed',
         doctor_ids: s.doctor_ids || [], branch_ids: s.branch_ids || [], is_available: s.is_available !== false,
         booking_conditions: s.booking_conditions || null, insurance_notes: s.insurance_notes || null,
-      })));
-      if (step === 5 && insurers) await replace('clinic_insurers', insurers.filter((i) => i.name).map((i) => ({
+      })), FIELDS.services);
+      if (step === 5 && insurers) await saveRows('clinic_insurers', insurers.filter((i) => i.name).map((i) => ({
+        ...(i.id ? { id: i.id } : {}),
         name: i.name, branches: i.branches || [], specialties: i.specialties || [], covered_services: i.covered_services || [],
         approval_required: !!i.approval_required, conditions: i.conditions || null, notes: i.notes || null, is_active: i.is_active !== false,
-      })));
+      })), FIELDS.insurers);
 
       if (step === 6 && permissions) {
         await supabase.from('clinics').update({ permissions, setup_step: 6 }).eq('id', C).eq('organization_id', organizationId);

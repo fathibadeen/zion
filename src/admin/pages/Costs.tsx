@@ -347,7 +347,7 @@ export function AdminAIProviders() {
           </AField>
           <AField label="المعرّف" required><AInput dir="ltr" value={form.provider} onChange={(e) => setForm((f) => ({ ...f, provider: e.target.value }))} placeholder="groq" /></AField>
           <AField label="الاسم المعروض" required><AInput value={form.name} onChange={(e) => setForm((f) => ({ ...f, name: e.target.value }))} placeholder="Groq Production" /></AField>
-          <AField label="النموذج الافتراضي"><AInput dir="ltr" value={form.model} onChange={(e) => setForm((f) => ({ ...f, model: e.target.value }))} placeholder="llama-3.3-70b-versatile" /></AField>
+          <AField label="النموذج الافتراضي"><AInput dir="ltr" value={form.model} onChange={(e) => setForm((f) => ({ ...f, model: e.target.value }))} placeholder="openai/gpt-oss-120b" /></AField>
           <div className="sm:col-span-2"><AField label="API Key" hint="اختياري — يُشفّر فور الحفظ ويُعرض مقنّعاً فقط">
             <AInput dir="ltr" type="password" value={form.api_key} onChange={(e) => setForm((f) => ({ ...f, api_key: e.target.value }))} placeholder="gsk_..." />
           </AField></div>

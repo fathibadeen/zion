@@ -91,13 +91,15 @@ export async function getClinic(supabase, organizationId, clinicId) {
 }
 
 /** جدول الأوقات المتاحة: من ساعات عمل الفرع − المواعيد المحجوزة (§4.5) */
-export async function computeAvailableSlots(supabase, { clinicId, date, branchId, doctorId, serviceId }) {
+export async function computeAvailableSlots(supabase, { clinicId, organizationId, date, branchId, doctorId, serviceId }) {
   if (!clinicId || !date) return { ok: false, code: 'missing_input', message: 'حدد التاريخ' };
-  const clinic = await getClinic(supabase, null, clinicId);
+  // عزل المستأجر: العيادة تُقرأ داخل منظمة الطلب إن مُرّرت
+  const clinic = await getClinic(supabase, organizationId || null, clinicId);
   if (!clinic) return { ok: false, code: 'clinic_not_found', message: 'لا توجد عيادة مهيكلة بعد' };
 
   // الفرع (الأول إن لم يُحدد)
   let branchQ = supabase.from('clinic_branches').select('*').eq('clinic_id', clinicId).eq('is_active', true);
+  if (organizationId) branchQ = branchQ.eq('organization_id', organizationId);
   if (branchId) branchQ = branchQ.eq('id', branchId);
   const { data: branches } = await branchQ.order('created_at', { ascending: true }).limit(1);
   const branch = branches?.[0];
@@ -114,7 +116,7 @@ export async function computeAvailableSlots(supabase, { clinicId, date, branchId
   // مدة الخدمة الافتراضية
   let slotMin = 30;
   if (serviceId) {
-    const { data: svc } = await supabase.from('clinic_services').select('duration_minutes').eq('id', serviceId).maybeSingle();
+    const { data: svc } = await supabase.from('clinic_services').select('duration_minutes').eq('id', serviceId).eq('clinic_id', clinicId).maybeSingle();
     if (svc?.duration_minutes) slotMin = svc.duration_minutes;
   }
 
@@ -123,6 +125,7 @@ export async function computeAvailableSlots(supabase, { clinicId, date, branchId
   let apptQ = supabase.from('clinic_appointments').select('starts_at, ends_at, doctor_id, status')
     .eq('clinic_id', clinicId).gte('starts_at', new Date(dayStart).toISOString()).lt('starts_at', new Date(dayEnd).toISOString())
     .in('status', ['confirmed', 'pending']);
+  if (organizationId) apptQ = apptQ.eq('organization_id', organizationId);
   if (doctorId) apptQ = apptQ.eq('doctor_id', doctorId);
   const { data: booked } = await apptQ;
   if (booked) {
@@ -160,7 +163,9 @@ export async function createAppointment(supabase, input) {
   if (!clinicId || !date || !time || !patientName || !patientPhone) return { ok: false, code: 'missing_input', message: 'بيانات الحجز ناقصة' };
 
   const idem = input.idempotency_key || makeIdemKey([clinicId, doctorId || '-', branchId || '-', date, time, patientPhone]);
-  const { data: dup } = await supabase.from('clinic_appointments').select('id, status, starts_at, ref').eq('clinic_id', clinicId).eq('idempotency_key', idem).in('status', ['confirmed', 'pending']).maybeSingle();
+  let dupQ = supabase.from('clinic_appointments').select('id, status, starts_at, ref').eq('clinic_id', clinicId).eq('idempotency_key', idem).in('status', ['confirmed', 'pending']);
+  if (organizationId) dupQ = dupQ.eq('organization_id', organizationId);
+  const { data: dup } = await dupQ.maybeSingle();
   if (dup) {
     const f = fmtRiyadh(dup.starts_at);
     return { ok: true, status: dup.status, duplicate: true, id: dup.id, honest_reply: `${HONEST_REPLIES[dup.status]} مسبقاً — ${f.label}` };
@@ -169,7 +174,7 @@ export async function createAppointment(supabase, input) {
   const startsAt = toRiyadhIso(date, time);
   let endsAt = startsAt;
   if (serviceId) {
-    const { data: svc } = await supabase.from('clinic_services').select('duration_minutes').eq('id', serviceId).maybeSingle();
+    const { data: svc } = await supabase.from('clinic_services').select('duration_minutes').eq('id', serviceId).eq('clinic_id', clinicId).maybeSingle();
     if (svc?.duration_minutes) endsAt = new Date(new Date(startsAt).getTime() + svc.duration_minutes * 60_000).toISOString();
   }
 
@@ -188,18 +193,19 @@ export async function createAppointment(supabase, input) {
 
   // فحص تصادم بعد الإدراج (server-side) — الأحدث يُراجَع
   const { data: overlaps } = await supabase.from('clinic_appointments').select('id, created_at, starts_at')
-    .eq('clinic_id', clinicId).eq('starts_at', startsAt).neq('id', created.id).in('status', ['confirmed']).gt('starts_at', new Date(0).toISOString());
+    .eq('clinic_id', clinicId).eq('organization_id', organizationId).eq('starts_at', startsAt)
+    .neq('id', created.id).in('status', ['confirmed']).gt('starts_at', new Date(0).toISOString());
   let realOverlap = (overlaps || []).filter((o) => !doctorId || true);
   if (branchId) realOverlap = realOverlap.filter(() => true);
   if (realOverlap.length && doctorId) {
-    const withDoc = await supabase.from('clinic_appointments').select('id, doctor_id, created_at').eq('clinic_id', clinicId).eq('starts_at', startsAt).eq('doctor_id', doctorId).neq('id', created.id).eq('status', 'confirmed');
+    const withDoc = await supabase.from('clinic_appointments').select('id, doctor_id, created_at').eq('clinic_id', clinicId).eq('organization_id', organizationId).eq('starts_at', startsAt).eq('doctor_id', doctorId).neq('id', created.id).eq('status', 'confirmed');
     realOverlap = withDoc.data || [];
   }
   if (realOverlap.length && new Date(realOverlap[0].created_at) <= new Date(created.created_at)) {
     // هناك أقدم منّا بنفس الوقت → نحن المتعارضون
     await supabase.from('clinic_appointments').update({ status: APPT_STATES.FAILED, updated_at: new Date().toISOString() }).eq('id', created.id);
     await logEvent(supabase, { organization_id: organizationId, clinic_id: clinicId, appointment_id: created.id, event_type: 'create.double_book_prevented', actor, result: 'compensated', detail: { conflict_with: realOverlap[0].id, starts_at: startsAt } });
-    const alt = await computeAvailableSlots(supabase, { clinicId, date, branchId, doctorId, serviceId });
+    const alt = await computeAvailableSlots(supabase, { clinicId, organizationId, date, branchId, doctorId, serviceId });
     return {
       ok: false, code: 'slot_taken', id: created.id,
       message: 'الوقت محجوز لشخص آخر',
@@ -224,22 +230,35 @@ export async function createAppointment(supabase, input) {
 export async function rescheduleAppointment(supabase, input) {
   const { organizationId, clinicId, appointmentId, newDate, newTime, patientPhone, actor = 'agent' } = input || {};
   if (!appointmentId || !newDate || !newTime) return { ok: false, code: 'missing_input', message: 'بيانات التعديل ناقصة' };
-  const { data: appt } = await supabase.from('clinic_appointments').select('*').eq('clinic_id', clinicId).eq('id', appointmentId).maybeSingle();
+  // تحقق الهوية إلزامي: لا تعديل بلا الجوال المسجل (لا يوجد مسار بديل)
+  const phone = String(patientPhone || '').trim();
+  if (!phone) return { ok: false, code: 'identity_required', message: 'الجوال المسجل في الحجز مطلوب للتحقق قبل التعديل', honest_reply: 'قبل تعديل الموعد أحتاج رقم الجوال المسجل في الحجز' };
+  let apptQ = supabase.from('clinic_appointments').select('*').eq('clinic_id', clinicId).eq('id', appointmentId);
+  if (organizationId) apptQ = apptQ.eq('organization_id', organizationId);
+  const { data: appt } = await apptQ.maybeSingle();
   if (!appt) return { ok: false, code: 'not_found', message: 'لم أجد هذا الموعد', honest_reply: 'لم أجد موعداً بهذه البيانات' };
-  if (patientPhone && String(appt.patient_phone).slice(-9) !== String(patientPhone).slice(-9)) {
+  if (String(appt.patient_phone).slice(-9) !== phone.slice(-9)) {
     await logEvent(supabase, { organization_id: organizationId, clinic_id: clinicId, appointment_id: appointmentId, event_type: 'reschedule.identity_mismatch', actor, result: 'denied', detail: {} });
     return { ok: false, code: 'patient_mismatch', message: 'رقم الجوال لا يطابق صاحب الموعد', honest_reply: 'رقم الجوال لا يطابق صاحب الموعد — أتأكد من الرقم الصحيح' };
   }
   if (!['confirmed', 'pending'].includes(appt.status)) return { ok: false, code: 'not_reschedulable', message: 'حالة الموعد لا تسمح بالتعديل', honest_reply: 'هذا الموعد لا يمكن تعديله بحالته الحالية' };
 
   const newStarts = toRiyadhIso(newDate, newTime);
-  const { data: clash } = await supabase.from('clinic_appointments').select('id').eq('clinic_id', clinicId).eq('starts_at', newStarts).eq('status', 'confirmed').neq('id', appointmentId).limit(1);
+  let clashQ = supabase.from('clinic_appointments').select('id').eq('clinic_id', clinicId).eq('starts_at', newStarts).eq('status', 'confirmed').neq('id', appointmentId);
+  if (organizationId) clashQ = clashQ.eq('organization_id', organizationId);
+  const { data: clash } = await clashQ.limit(1);
   if ((clash || []).length) {
-    const alt = await computeAvailableSlots(supabase, { clinicId, date: newDate, branchId: appt.branch_id, doctorId: appt.doctor_id, serviceId: appt.service_id });
+    const alt = await computeAvailableSlots(supabase, { clinicId, organizationId, date: newDate, branchId: appt.branch_id, doctorId: appt.doctor_id, serviceId: appt.service_id });
     return { ok: false, code: 'slot_taken', message: 'الوقت الجديد محجوز', honest_reply: 'الوقت الجديد محجوز مسبقاً', alternatives: (alt.slots || []).slice(0, 4) };
   }
   const old = fmtRiyadh(appt.starts_at);
-  const { data: updated, error } = await supabase.from('clinic_appointments').update({ starts_at: newStarts, ends_at: new Date(new Date(newStarts).getTime() + 30 * 60_000).toISOString(), status: APPT_STATES.CONFIRMED, updated_at: new Date().toISOString() }).eq('id', appointmentId).select('*').single();
+  // المدة تُحفظ من مدة الخدمة إن عُرفت، وإلا من مدة الموعد الأصلية (لا نثبّتها على ٣٠ دقيقة)
+  const durationMin = appt.ends_at && appt.starts_at
+    ? Math.max(5, Math.round((new Date(appt.ends_at).getTime() - new Date(appt.starts_at).getTime()) / 60_000))
+    : 30;
+  let updateQ = supabase.from('clinic_appointments').update({ starts_at: newStarts, ends_at: new Date(new Date(newStarts).getTime() + durationMin * 60_000).toISOString(), status: APPT_STATES.CONFIRMED, updated_at: new Date().toISOString() }).eq('id', appointmentId);
+  if (organizationId) updateQ = updateQ.eq('organization_id', organizationId);
+  const { data: updated, error } = await updateQ.select('*').single();
   if (error || !updated) return { ok: false, code: 'update_failed', message: 'تعذّر تعديل الموعد', honest_reply: HONEST_REPLIES.failed };
   await logEvent(supabase, { organization_id: organizationId, clinic_id: clinicId, appointment_id: appointmentId, event_type: 'rescheduled', actor, result: 'ok', detail: { from: appt.starts_at, to: newStarts } });
   const f = fmtRiyadh(updated.starts_at);
@@ -249,23 +268,31 @@ export async function rescheduleAppointment(supabase, input) {
 /** إلغاء موعد — تحقق هوية + سياسة (§4.5، §9) */
 export async function cancelAppointment(supabase, input) {
   const { organizationId, clinicId, appointmentId, patientPhone, reason, actor = 'agent' } = input || {};
-  const { data: appt } = await supabase.from('clinic_appointments').select('*').eq('clinic_id', clinicId).eq('id', appointmentId).maybeSingle();
+  // تحقق الهوية إلزامي: لا إلغاء بلا الجوال المسجل
+  const phone = String(patientPhone || '').trim();
+  if (!phone) return { ok: false, code: 'identity_required', message: 'الجوال المسجل في الحجز مطلوب للتحقق قبل الإلغاء', honest_reply: 'قبل إلغاء الموعد أحتاج رقم الجوال المسجل في الحجز' };
+  let apptQ = supabase.from('clinic_appointments').select('*').eq('clinic_id', clinicId).eq('id', appointmentId);
+  if (organizationId) apptQ = apptQ.eq('organization_id', organizationId);
+  const { data: appt } = await apptQ.maybeSingle();
   if (!appt) return { ok: false, code: 'not_found', message: 'لم أجد هذا الموعد', honest_reply: 'لم أجد موعداً بهذه البيانات' };
-  if (patientPhone && String(appt.patient_phone).slice(-9) !== String(patientPhone).slice(-9)) {
+  if (String(appt.patient_phone).slice(-9) !== phone.slice(-9)) {
     await logEvent(supabase, { organization_id: organizationId, clinic_id: clinicId, appointment_id: appointmentId, event_type: 'cancel.identity_mismatch', actor, result: 'denied', detail: {} });
     return { ok: false, code: 'patient_mismatch', message: 'رقم الجوال لا يطابق صاحب الموعد', honest_reply: 'رقم الجوال لا يطابق صاحب الموعد — أتأكد من الرقم الصحيح' };
   }
   if (['cancelled', 'failed'].includes(appt.status)) return { ok: true, already: true, honest_reply: 'موعدك ملغى مسبقاً' };
-  const { error } = await supabase.from('clinic_appointments').update({ status: APPT_STATES.CANCELLED, notes: reason || appt.notes, updated_at: new Date().toISOString() }).eq('id', appointmentId);
+  let cancelQ = supabase.from('clinic_appointments').update({ status: APPT_STATES.CANCELLED, notes: reason || appt.notes, updated_at: new Date().toISOString() }).eq('id', appointmentId);
+  if (organizationId) cancelQ = cancelQ.eq('organization_id', organizationId);
+  const { error } = await cancelQ;
   if (error) return { ok: false, code: 'cancel_failed', message: 'تعذّر الإلغاء', honest_reply: HONEST_REPLIES.failed };
   await logEvent(supabase, { organization_id: organizationId, clinic_id: clinicId, appointment_id: appointmentId, event_type: 'cancelled', actor, result: 'ok', detail: { reason: reason || null } });
   return { ok: true, honest_reply: 'تم إلغاء موعدك. ننتظرك في مناسبة أخرى.' };
 }
 
 /** البحث عن مواعيد مريض — تحقق هوية إلزامي (§4.8، §9) */
-export async function findPatientAppointments(supabase, { clinicId, phone, name }) {
+export async function findPatientAppointments(supabase, { organizationId, clinicId, phone, name }) {
   if (!phone && !name) return { ok: false, code: 'missing_input', message: 'أحتاج الجوال أو الاسم للبحث' };
   let q = supabase.from('clinic_appointments').select('*').eq('clinic_id', clinicId).in('status', ['confirmed', 'pending', 'rescheduled']).gte('starts_at', new Date().toISOString());
+  if (organizationId) q = q.eq('organization_id', organizationId);
   if (phone) q = q.eq('patient_phone', phone);
   else if (name) q = q.ilike('patient_name', `%${name}%`);
   const { data: rows } = await q.order('starts_at', { ascending: true }).limit(5);

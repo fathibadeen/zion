@@ -17,7 +17,7 @@ export default withApi(async (req, res) => {
     const authUser = await requireUser(req);
     const organizationId = getOrgId(req);
     await requireMembership(authUser, organizationId);
-    let q = supabase.from('integration_logs_v2').select('*')
+    let q = supabase.from('integration_logs').select('*')
       .eq('organization_id', organizationId)
       .order('created_at', { ascending: false }).limit(150);
     if (req.query.level) q = q.eq('level', req.query.level);

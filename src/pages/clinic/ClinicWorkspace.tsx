@@ -183,11 +183,15 @@ export default function ClinicWorkspace() {
               <div className="space-y-2 p-3 text-[12px]">
                 <div className="flex items-center justify-between rounded-xl bg-surface-2 px-3 py-2">
                   <span className="flex items-center gap-1.5"><PhoneCall className="h-3.5 w-3.5" />المكالمات الصوتية</span>
-                  <Badge tone="success">تعمل فعلياً</Badge>
+                  <Badge tone={OV?.channel_status?.voice?.configured ? 'success' : 'warning'}>
+                    {OV?.channel_status?.voice?.configured ? 'رقم مربوط' : 'لا رقم مربوط'}
+                  </Badge>
                 </div>
                 <div className="flex items-center justify-between rounded-xl bg-surface-2 px-3 py-2">
                   <span className="flex items-center gap-1.5"><MessageCircle className="h-3.5 w-3.5" />واتساب</span>
-                  <Badge tone="warning">بانتظار ربط القناة</Badge>
+                  <Badge tone={OV?.channel_status?.whatsapp?.configured ? 'success' : 'warning'}>
+                    {OV?.channel_status?.whatsapp?.configured ? 'قناة مفعّلة' : 'بانتظار ربط القناة'}
+                  </Badge>
                 </div>
                 <div className="flex items-center justify-between rounded-xl bg-surface-2 px-3 py-2">
                   <span className="flex items-center gap-1.5"><CalendarCheck className="h-3.5 w-3.5" />مصدر المواعيد</span>

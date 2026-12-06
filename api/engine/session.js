@@ -8,6 +8,8 @@ import { splitIntoSentences } from '../../engine/chunker.js';
 import { describeEngine, resolveEngineStatus, COST_RATES } from '../../engine/index.js';
 import { loadKnowledge } from '../../engine/knowledge.js';
 import { buildSystemPrompt } from '../../engine/conversation.js';
+import { CallSession } from '../../engine/session.js';
+import { realtimeRegistry } from '../../engine/realtime/session.js';
 
 export default withApi(async (req, res) => {
   if (req.method !== 'POST') return res.status(405).json({ error: 'استخدم POST لبدء جلسة' });
@@ -54,6 +56,12 @@ export default withApi(async (req, res) => {
   const greeting = (agent.greeting || 'هلا وغلا فيك، كيف أقدر خدمك؟').trim();
   const chunks = splitIntoSentences(greeting, 200);
 
+  // جهّز جلسة المحرك الآن (بالتوازي مع كتابة الترحيب) — أول دورة لا تنتظر تحميلها
+  const rt = realtimeRegistry.open({ organizationId, conversationId: call.id, agentId: agent.id, channel: 'browser' });
+  const sessionPrep = CallSession.load({ organizationId, callId: call.id })
+    .then((loaded) => { rt.callSession = loaded; return loaded; })
+    .catch((err) => { console.error('[engine:session] preload:', err.message); return null; });
+
   const events = [
     { event_type: 'channel.answered', payload: { source: 'browser_test', via: 'WebRTC (اختبار متصفح)' } },
     { event_type: 'engine.session_started', payload: { session_id: sessionId, agent: agent.name, voice: agent.voice_id, dialect: agent.dialect } },
@@ -88,11 +96,15 @@ export default withApi(async (req, res) => {
     estimated_cost: Number((greeting.length * COST_RATES.tts_per_character).toFixed(6)),
   });
 
-  await audit(organizationId, authUser, 'engine.test_session_started', 'call', call.id, { agent: agent.name });
-
-  const engineStatus = await resolveEngineStatus();
+  const [engineStatus] = await Promise.all([
+    resolveEngineStatus(),
+    sessionPrep,
+    audit(organizationId, authUser, 'engine.test_session_started', 'call', call.id, { agent: agent.name }),
+  ]);
+  realtimeRegistry.sweep();
   return res.status(201).json({
     call_id: call.id,
+    realtime_session_id: rt.sessionId,
     session_id: sessionId,
     greeting,
     chunks,

@@ -6,8 +6,21 @@
  * معرفة الشركة (FAQ) — لا يختلق معلومات غير موجودة في المعرفة.
  */
 
-export const GROQ_LLM_MODEL = 'llama-3.3-70b-versatile';
+/**
+ * الافتراضي نموذج متاح فعليًا على Groq لحسابات المفاتيح الجديدة.
+ * llama-3.3-70b-versatile لم يعد متاحًا لكل الحسابات، فوضعه افتراضيًا كان
+ * يستهلك أول نداء على محاولة فاشلة (404) قبل حل النموذج المتاح.
+ */
+export const GROQ_LLM_MODEL = 'openai/gpt-oss-120b';
 const GROQ_BASE = 'https://api.groq.com/openai/v1';
+
+/**
+ * اختيار النموذج بلا معرّف صلب: إعداد المزود ← GROQ_MODEL ← الافتراضي.
+ * يسمح بتشغيل openai/gpt-oss-120b أو أي نموذج متاح للمفتاح دون تعديل الكود.
+ */
+export function resolveGroqModel(settings = {}) {
+  return settings.model || process.env.GROQ_MODEL || GROQ_LLM_MODEL;
+}
 
 export class LLMProvider {
   get name() { return 'llm-base'; }
@@ -24,6 +37,8 @@ export class LLMProvider {
   async extract_entities(text) { throw new Error('extract_entities غير منفذ'); }
   async health() { return { provider: this.name, model: this.model, status: 'unknown' }; }
 }
+
+import { streamGroqChat, toChatMessages } from './stream-llm.js';
 
 /** Groq Adapter — أي منطق خاص بـ Groq يبقى هنا فقط. */
 export class GroqLLMAdapter extends LLMProvider {
@@ -84,12 +99,47 @@ export class GroqLLMAdapter extends LLMProvider {
       if (!res.ok) return null;
       const data = await res.json();
       const ids = (data.data || []).map((m) => m.id).filter(Boolean);
-      const preferred = ['llama-3.3-70b-versatile', 'llama-3.1-8b-instant', 'openai/gpt-oss-120b', 'openai/gpt-oss-20b'];
+      const preferred = ['openai/gpt-oss-120b', 'openai/gpt-oss-20b', 'qwen/qwen3.8-27b', 'allam-2-7b', 'llama-3.3-70b-versatile', 'llama-3.1-8b-instant'];
       for (const p of preferred) if (ids.includes(p)) return p;
       const chatLike = ids.find((id) => /llama|gpt|gemma|qwen|mistral/i.test(id) && !/whisper|tts|guard|embed/i.test(id));
       return chatLike || null;
     } catch {
       return null;
+    }
+  }
+
+  /**
+   * بث الرموز الحقيقي عبر SSE — الكلام يبدأ بعد أول جملة لا بعد الرد كامل.
+   * عند فشل البث (شبكة/مزود) نرجع للتوليد الدفعي مرة واحدة حتى لا تموت المكالمة.
+   */
+  async *stream_tokens(input) {
+    const signal = input && input.signal ? input.signal : null;
+    if (signal && signal.aborted) { const err = new Error('تم إلغاء توليد الرد (barge-in)'); err.name = 'AbortError'; throw err; }
+    this.lastError = null;
+    this.lastCallAt = new Date().toISOString();
+    const messages = toChatMessages(input.systemPrompt, input.messages);
+    try {
+      let sawText = false;
+      for await (const part of streamGroqChat({
+        apiKey: this.apiKey,
+        model: this.model_,
+        messages,
+        temperature: input.agent && input.agent.temperature != null ? Number(input.agent.temperature) : 0.4,
+        signal,
+        tools: input.tools,
+        onToolCall: input.onToolCall,
+      })) {
+        if (part.text) { sawText = true; yield part.text; }
+      }
+      if (!sawText) {
+        const reply = await this.generate_response(input);
+        if (reply) yield reply;
+      }
+    } catch (err) {
+      if (err && err.name === 'AbortError') throw err;
+      this.lastError = String(err.message || err);
+      const reply = this.fallback ? await this.fallback.generate_response(input) : await this.generate_response(input);
+      if (reply) yield reply;
     }
   }
 
@@ -234,6 +284,12 @@ export class SawtiLocalLLM extends LLMProvider {
     return bestScore >= 0.3 ? best : null;
   }
 
+  async *stream_tokens(input) {
+    const reply = await this.generate_response(input);
+    const pieces = String(reply || '').split(/(?<=[.!؟?،,])\s*/);
+    for (const piece of pieces) if (piece) yield piece;
+  }
+
   async generate_response({ messages = [], agent = {}, knowledge = {}, intent, entities, signal } = {}) {
     if (signal && signal.aborted) {
       const err = new Error('تم إلغاء توليد الرد (barge-in)'); err.name = 'AbortError'; throw err;
@@ -350,8 +406,8 @@ export class SawtiLocalLLM extends LLMProvider {
 export function getLLMProvider(settings = {}) {
   const apiKey = settings.api_key || process.env.GROQ_API_KEY;
   const local = new SawtiLocalLLM();
-  if (apiKey) return new GroqLLMAdapter({ apiKey, model: settings.model || GROQ_LLM_MODEL, fallback: local });
+  if (apiKey) return new GroqLLMAdapter({ apiKey, model: resolveGroqModel(settings), fallback: local });
   return local;
 }
 
-export default { LLMProvider, GroqLLMAdapter, SawtiLocalLLM, getLLMProvider, GROQ_LLM_MODEL };
+export default { LLMProvider, GroqLLMAdapter, SawtiLocalLLM, getLLMProvider, resolveGroqModel, GROQ_LLM_MODEL };

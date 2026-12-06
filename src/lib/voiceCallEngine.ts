@@ -46,8 +46,14 @@ interface QueuedChunk {
   text: string;
   generation: number;
   audio?: HTMLAudioElement;
+  /** صوت جاهز من مسار البث (NDJSON) — يُشغَّل مباشرة بدل طلب /api/voices */
+  audioBase64?: string | null;
+  format?: string | null;
   played: boolean;
   cancelled: boolean;
+  /** جلب /api/voices بدأ لهذا المقطع (للمسار الدفعي/الترحيب) */
+  fetchStarted?: boolean;
+  readyPromise?: Promise<void>;
 }
 
 const SILENCE_MS = 800;
@@ -69,6 +75,9 @@ export class VoiceCallEngine {
   private queue: QueuedChunk[] = [];
   private playing = false;
   private pendingAbort: AbortController | null = null;
+  private streamAbort: AbortController | null = null;
+  /** معرّف جلسة المحرك المتدفقة — يُعاد استخدامه بين الدورات ليبقى السياق */
+  private rtSessionId: string | null = null;
   private ended = false;
   private reconnects = 0;
   private audioErrors = 0;
@@ -81,6 +90,11 @@ export class VoiceCallEngine {
   private mediaStream: MediaStream | null = null;
   private audioContext: AudioContext | null = null;
   private analyser: AnalyserNode | null = null;
+  /** جدولة الصوت: الوقت التالي على ساعة AudioContext — وصلات بلا فواصل */
+  private scheduledUntil = 0;
+  private activeSources: AudioBufferSourceNode[] = [];
+  private finishTimer: number | null = null;
+  private pumpRunning = false;
   private rafId: number | null = null;
   private freqData: Uint8Array | null = null;
 
@@ -155,6 +169,8 @@ export class VoiceCallEngine {
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || 'تعذر بدء المكالمة');
       this.session = { call_id: data.call_id, session_id: data.session_id };
+      // جلسة محرك مُهيأة مسبقًا على الخادم — أول دورة تبدأ فورًا بدل تحميلها
+      this.rtSessionId = data.realtime_session_id || null;
       this.startedAt = Date.now();
       this.turns = 0; this.bargeIns = 0; this.generation = 1;
       this.queue = []; this.reconnects = 0;
@@ -291,22 +307,42 @@ export class VoiceCallEngine {
     };
     this.recognition.onerror = (e: any) => {
       if (!this.recognition) return;
-      if (e.error === 'not-allowed' || e.error === 'service-not-allowed') {
-        this.lastError = 'المتصفح منع الميكروفون — اسمح بالوصول ثم أعد الاتصال';
+      const err = String(e?.error || '');
+      if (err === 'not-allowed' || err === 'service-not-allowed') {
+        this.lastError = 'المتصفح منع الميكروفون — اسمح بالوصول من إعدادات الموقع ثم أعد الاتصال';
         this.opts.onError?.(this.lastError);
         this.stopListening();
         this.setPhase('error');
         return;
       }
-      if (e.error === 'network') {
+      if (err === 'audio-capture') {
+        this.lastError = 'لم يُعثر على ميكروفون — تحقق من الجهاز وإعدادات المتصفح';
+        this.opts.onError?.(this.lastError);
+        this.stopListening();
+        this.setPhase('error');
+        return;
+      }
+      if (err === 'language-not-supported') {
+        this.lastError = 'لغة التعرف ar-SA غير مدعومة في هذا المتصفح';
+        this.opts.onError?.(this.lastError);
+        this.stopListening();
+        this.setPhase('error');
+        return;
+      }
+      if (err === 'network') {
         this.networkErrors++;
         this.handleReconnect();
+        return;
+      }
+      // 'no-speech' / 'aborted' / 'unknown' — إعادة تشغيل هادئة (لا إظهار خطأ)
+      if (this.listening && !this.ended && !this.muted) {
+        setTimeout(() => { try { this.recognition?.start(); } catch { /* already started */ } }, 200);
       }
     };
     this.recognition.onend = () => {
       if (!this.recognition) return;
       if (this.listening && !this.ended && !this.muted) {
-        setTimeout(() => { try { this.recognition?.start(); } catch { /* started */ } }, 120);
+        setTimeout(() => { try { this.recognition?.start(); } catch { /* already started */ } }, 150);
       }
     };
   }
@@ -331,9 +367,17 @@ export class VoiceCallEngine {
   }
 
   startListening() {
-    if (this.listening || !this.recognition) return;
+    if (!this.recognition) return;
+    if (this.listening) return;
     this.listening = true;
-    try { this.recognition.start(); } catch { /* already */ }
+    try { this.recognition.start(); }
+    catch (e: any) {
+      // InvalidStateError = already started → تجاهل
+      if (!/InvalidState/i.test(String(e?.message || e))) {
+        this.lastError = 'تعذر بدء التعرف الصوتي — ' + String(e?.message || e);
+        this.opts.onError?.(this.lastError);
+      }
+    }
   }
   stopListening() {
     this.listening = false;
@@ -388,10 +432,17 @@ export class VoiceCallEngine {
       if (!q.played) q.cancelled = true;
     }
     this.queue = this.queue.filter((q) => q.played);
+    for (const src of this.activeSources) {
+      try { src.onended = null; src.stop(); } catch { /* ok */ }
+    }
+    this.activeSources = [];
+    this.scheduledUntil = 0;
+    if (this.finishTimer) { clearTimeout(this.finishTimer); this.finishTimer = null; }
     this.playing = false;
     this.agentSpeaking = false;
     this.generation++;
     if (this.pendingAbort) { this.pendingAbort.abort('barge-in'); this.pendingAbort = null; }
+    if (this.streamAbort) { this.streamAbort.abort('barge-in'); this.streamAbort = null; }
   }
 
   /* --------------------------- دورة المعالجة --------------------------- */
@@ -400,6 +451,97 @@ export class VoiceCallEngine {
     const myGen = this.generation;
     this.setPhase('processing');
     const t0 = performance.now();
+    // المسار المتدفق أولاً: أول مقطع صوت يصل بعد أول جملة، لا بعد الرد كامل.
+    try {
+      const streamed = await this.processTurnStreaming(text, myGen);
+      if (streamed) return;
+    } catch (err: any) {
+      if (err?.name === 'AbortError') return;
+      if (this.generation > myGen) return;
+      // مسار البث غير متاح (نشر قديم/404) → نكمل بالمسار الدفعي أدناه
+    }
+    await this.processTurnLegacy(text, myGen, t0);
+  }
+
+  /**
+   * مسار البث: يستهلك NDJSON ويشغّل كل مقطع صوت فور وصوله.
+   * يعيد false إن لم يكن المسار متاحاً (فيُستخدم المسار الدفعي).
+   */
+  private async processTurnStreaming(text: string, myGen: number): Promise<boolean> {
+    if (!this.session) return false;
+    const abort = new AbortController();
+    this.streamAbort = abort;
+    const res = await fetch(`${this.opts.apiBase || ''}/api/engine/stream`, {
+      method: 'POST',
+      headers: this.authHeaders(),
+      signal: abort.signal,
+      body: JSON.stringify({
+        organization_id: this.opts.organizationId,
+        call_id: this.session.call_id,
+        realtime_session_id: this.rtSessionId,
+        utterance: text,
+        interrupt: this.agentSpeaking,
+        channel: 'browser',
+        voice_id: this.opts.voiceId,
+        stt_source: 'voice-call',
+      }),
+    });
+    if (res.status === 404 || res.status === 405) { this.streamAbort = null; return false; }
+    if (!res.ok || !res.body) {
+      this.streamAbort = null;
+      throw new Error(`stream ${res.status}`);
+    }
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = '';
+    let sawAudio = false;
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (this.generation > myGen || this.ended) { try { await reader.cancel(); } catch { /* ok */ } break; }
+      buffer += decoder.decode(value, { stream: true });
+      let newline = buffer.indexOf('\n');
+      while (newline >= 0) {
+        const line = buffer.slice(0, newline).trim();
+        buffer = buffer.slice(newline + 1);
+        newline = buffer.indexOf('\n');
+        if (!line) continue;
+        let event: any;
+        try { event = JSON.parse(line); } catch { continue; }
+        if (event.type === 'session' && event.realtime_session_id) {
+          this.rtSessionId = event.realtime_session_id;
+        } else if (event.type === 'audio') {
+          sawAudio = true;
+          this.queue.push({
+            text: event.text || '',
+            generation: myGen,
+            audioBase64: event.audio_base64 || null,
+            format: event.format || null,
+            played: false,
+            cancelled: false,
+          });
+          this.kickPlayback();
+          if (event.first_audio_ms != null) this.lastTtsLatency = event.first_audio_ms;
+        } else if (event.type === 'interrupted') {
+          this.cancelAllPlayback();
+          return true;
+        } else if (event.type === 'done') {
+          this.lastLlmLatency = Math.round(performance.now() - this.lastProcessedAt);
+          if (event.reply) this.opts.onTranscript('agent', event.reply, { interrupted: false });
+          this.pingDiagnostics();
+        } else if (event.type === 'state' && event.state === 'SPEAKING') {
+          this.setPhase('speaking');
+        }
+      }
+    }
+    this.streamAbort = null;
+    if (!this.ended && this.session && !this.agentSpeaking && !sawAudio) this.setPhase('listening');
+    return true;
+  }
+
+  /** المسار الدفعي (احتياطي): نفس عقد /api/engine/turn السابق. */
+  private async processTurnLegacy(text: string, myGen: number, t0: number) {
+    if (!this.session || this.ended) return;
     const abort = new AbortController();
     this.pendingAbort = abort;
 
@@ -438,60 +580,131 @@ export class VoiceCallEngine {
     }
   }
 
-  /* ------------------ Audio Queue (أجيال + إلغاء + تنظيف) ------------------ */
+  /* ------------------ تشغيل مدرج بلا فواصل (Web Audio) ------------------ */
   private enqueueSpeech(_fullText: string, chunks: string[]) {
     const gen = this.generation;
     for (const text of chunks) this.queue.push({ text, generation: gen, played: false, cancelled: false });
-    this.playNext();
+    this.kickPlayback();
   }
 
-  private playNext() {
-    if (this.playing) return;
-    const next = this.queue.find((q) => !q.played && !q.cancelled);
-    if (!next) {
-      this.agentSpeaking = false;
-      if (this.session && !this.ended) this.setPhase(this.muted ? 'muted' : 'listening');
-      return;
-    }
-    this.playing = true;
-    this.agentSpeaking = true;
-    this.agentAudioStart = Date.now();
-    this.wakeLevelLoop();
-    this.setPhase('speaking');
-    const t0 = performance.now();
+  private kickPlayback() {
+    if (this.ended) return;
+    if (this.pumpRunning) return;
+    this.pumpRunning = true;
+    void this.pump();
+  }
 
-    fetch(`${this.opts.apiBase || ''}/api/voices`, {
+  /**
+   * يجدول كل مقطع فور توفره: أول مقطع يبدأ مباشرة، والتالي يبدأ عند نهاية الأول
+   * تمامًا (nextStart) بدل انتظار حدث ended ثم إعادة فك ترميز — لا فجوة مسموعة.
+   */
+  private async pump(): Promise<void> {
+    try {
+      for (;;) {
+        if (this.ended) return;
+        const next = this.queue.find((q) => !q.played && !q.cancelled);
+        if (!next) break;
+        if (next.generation < this.generation) { next.cancelled = true; continue; }
+        if (!next.audioBase64) {
+          const upcoming = this.queue.filter((q) => !q.played && !q.cancelled).slice(0, 3);
+          upcoming.forEach((c) => this.prefetchChunk(c));
+          if (next.readyPromise) await next.readyPromise;
+          if (next.cancelled || this.generation > next.generation) { next.cancelled = true; continue; }
+          if (!next.audioBase64) { next.played = true; continue; }
+        }
+        this.playing = true;
+        this.agentSpeaking = true;
+        this.setPhase('speaking');
+        if (!this.agentAudioStart) this.agentAudioStart = Date.now();
+        this.wakeLevelLoop();
+        await this.playSegment(next);
+        next.played = true;
+      }
+    } finally {
+      this.pumpRunning = false;
+      if (!this.ended && this.queue.some((q) => !q.played && !q.cancelled)) this.kickPlayback();
+      else this.scheduleFinish();
+    }
+  }
+
+  private ensurePlaybackContext(): AudioContext | null {
+    if (this.audioContext) return this.audioContext;
+    const Ctx = (window as any).AudioContext || (window as any).webkitAudioContext;
+    if (!Ctx) return null;
+    try { this.audioContext = new Ctx(); } catch { return null; }
+    return this.audioContext;
+  }
+
+  private base64ToBuffer(b64: string): ArrayBuffer {
+    const bin = atob(b64);
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    return bytes.buffer;
+  }
+
+  /** يجدول المقطع على ساعة الصوت ويعود بعد بدء التشغيل (لا ينتظر نهايته). */
+  private async playSegment(chunk: QueuedChunk): Promise<void> {
+    if (!chunk.audioBase64) return;
+    const ctx = this.ensurePlaybackContext();
+    if (ctx) {
+      try {
+        const buffer = await ctx.decodeAudioData(this.base64ToBuffer(chunk.audioBase64));
+        const src = ctx.createBufferSource();
+        src.buffer = buffer;
+        src.connect(ctx.destination);
+        const startAt = Math.max(ctx.currentTime + 0.02, this.scheduledUntil);
+        src.start(startAt);
+        this.scheduledUntil = startAt + buffer.duration;
+        this.activeSources.push(src);
+        src.onended = () => { this.activeSources = this.activeSources.filter((s) => s !== src); };
+        return;
+      } catch { /* بيئة بلا Web Audio/فك ترميز → عنصر audio احتياطي */ }
+    }
+    await new Promise<void>((resolve) => {
+      const audio = new Audio(`data:audio/${chunk.format || 'wav'};base64,${chunk.audioBase64}`);
+      chunk.audio = audio;
+      audio.onended = () => resolve();
+      audio.onerror = () => { this.audioErrors++; resolve(); };
+      audio.play().catch(() => { this.audioErrors++; resolve(); });
+    });
+  }
+
+  /** جلب صوت مقطع نصي من /api/voices مبكرًا (الترحيب/المسار الدفعي). */
+  private prefetchChunk(chunk: QueuedChunk) {
+    if (chunk.fetchStarted || chunk.audioBase64) return;
+    chunk.fetchStarted = true;
+    const t0 = performance.now();
+    chunk.readyPromise = fetch(`${this.opts.apiBase || ''}/api/voices`, {
       method: 'POST',
       headers: this.authHeaders(),
-      body: JSON.stringify({
-        organization_id: this.opts.organizationId,
-        text: next.text,
-        voice_id: this.opts.voiceId,
-      }),
+      body: JSON.stringify({ organization_id: this.opts.organizationId, text: chunk.text, voice_id: this.opts.voiceId }),
     })
       .then((r) => r.json())
       .then((data) => {
-        if (next.cancelled || this.generation > next.generation) {
-          this.playing = false;
-          this.playNext();
-          return;
-        }
-        if (!data.audio_base64) { this.markPlayed(next); return; }
-        const audio = new Audio(`data:audio/${data.format || 'wav'};base64,${data.audio_base64}`);
-        next.audio = audio;
+        if (chunk.cancelled) return;
+        if (!data.audio_base64) { chunk.cancelled = true; return; }
+        chunk.audioBase64 = data.audio_base64;
+        chunk.format = data.format;
         this.lastTtsLatency = Math.round(performance.now() - t0);
-        audio.onended = () => this.markPlayed(next);
-        audio.onerror = () => { this.audioErrors++; this.markPlayed(next); };
-        audio.play().catch(() => { this.audioErrors++; this.markPlayed(next); });
       })
-      .catch(() => { this.audioErrors++; this.markPlayed(next); });
+      .catch(() => { chunk.cancelled = true; });
   }
 
-  private markPlayed(chunk: QueuedChunk) {
-    chunk.played = true;
-    if (chunk.audio) { chunk.audio.onended = null; chunk.audio.onerror = null; }
-    this.playing = false;
-    this.playNext();
+  /** بعد جدولة كل شيء: أعلن انتهاء النطق حين ينتهي آخر مقطع فعليًا. */
+  private scheduleFinish() {
+    if (this.finishTimer) { clearTimeout(this.finishTimer); this.finishTimer = null; }
+    if (this.ended) return;
+    const ctx = this.audioContext;
+    const remaining = ctx ? Math.max(0, (this.scheduledUntil - ctx.currentTime) * 1000) : 0;
+    this.finishTimer = window.setTimeout(() => {
+      this.finishTimer = null;
+      if (this.ended) return;
+      if (this.queue.some((q) => !q.played && !q.cancelled)) { this.kickPlayback(); return; }
+      this.playing = false;
+      this.agentSpeaking = false;
+      this.scheduledUntil = 0;
+      if (this.session) this.setPhase(this.muted ? 'muted' : 'listening');
+    }, remaining + 80);
   }
 
   /* ------------------------------ إنهاء + تنظيف ------------------------------ */
@@ -541,7 +754,13 @@ export class VoiceCallEngine {
       if (q.audio) { q.audio.pause(); q.audio.onended = null; q.audio.onerror = null; q.audio.src = ''; }
     }
     this.queue = [];
+    for (const src of this.activeSources) { try { src.onended = null; src.stop(); } catch { /* ok */ } }
+    this.activeSources = [];
+    this.scheduledUntil = 0;
+    if (this.finishTimer) { clearTimeout(this.finishTimer); this.finishTimer = null; }
     if (this.pendingAbort) { this.pendingAbort.abort('cleanup'); this.pendingAbort = null; }
+    if (this.streamAbort) { this.streamAbort.abort('cleanup'); this.streamAbort = null; }
+    this.rtSessionId = null;
     this.micLevelSmoothed = 0;
     this.opts.onLevel?.(0);
     this.opts.onDiagnostics?.(this.diagnostics);

@@ -1,3 +1,8 @@
+# Secrets — never commit
+.env
+.env.*
+!.env.example
+
 # Logs
 logs
 *.log
@@ -23,3 +28,4 @@ dist-ssr
 *.sln
 *.sw?
 .vite-source-tags.js
+/freebuff-sites-build/

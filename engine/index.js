@@ -83,7 +83,11 @@ export function describeEngine(modeOverride) {
       barge_in: true,
       transfer_to_human: true,
       sentence_level_streaming: true,
-      token_streaming: false,
+      // بث حقيقي للرموز عبر SSE (api/engine/stream) — والصوت يبقى تركيباً مقسّماً
+      // لأن Orpheus العربية السعودية لا تقدّم بثاً صوتياً أصلياً وحدّها 200 حرف.
+      token_streaming: true,
+      chunked_tts_streaming: true,
+      streaming_stt: 'deepgram (محوّل جاهز — يُختبر بمقبس وهمي)',
       multi_tenant: true,
       call_recording: true,
     },
@@ -95,7 +99,7 @@ export function describeEngine(modeOverride) {
     },
     providers: {
       stt: 'Groq Whisper Large V3 Turbo',
-      llm: 'Groq (llama-3.3-70b-versatile)',
+      llm: 'Groq (openai/gpt-oss-120b)',
       tts: 'Groq Orpheus Arabic Saudi (canopylabs/orpheus-arabic-saudi)',
       tts_voices: ORPHEUS_SA_VOICES.map((v) => v.id),
       default_voice: DEFAULT_VOICE,
