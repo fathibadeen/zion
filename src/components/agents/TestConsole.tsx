@@ -11,6 +11,7 @@ import { useCallDetail, useTransferDestinations } from '../../hooks/queries';
 import { Badge, Button, Card, Modal, Switch } from '../ui';
 import { EngineModePill, Waveform } from '../bits';
 import { speakArabic, speechSupported, stopSpeaking } from '../../lib/speech';
+import { LiveStt } from '../../lib/liveStt';
 import { voiceLabel } from '../../lib/voices';
 import { fmtCost, fmtDuration, fmtNum } from '../../lib/format';
 import { cn, shortId } from '../../lib/utils';
@@ -19,12 +20,6 @@ import type {
 } from '../../types';
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
-declare global {
-  interface Window {
-    SpeechRecognition?: any;
-    webkitSpeechRecognition?: any;
-  }
-}
 
 interface ChatMessage {
   id: string;
@@ -71,7 +66,11 @@ export default function TestConsole({ agent, organizationId }: { agent: Agent; o
   const [browserFallbackNoted, setBrowserFallbackNoted] = useState(false);
   const [ttsMode, setTtsMode] = useState<'provider' | 'browser' | null>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
-  const recognitionRef = useRef<any>(null);
+  const liveSttRef = useRef<LiveStt | null>(null);
+  const micStreamRef = useRef<MediaStream | null>(null);
+  const micCtxRef = useRef<AudioContext | null>(null);
+  const listeningRef = useRef(false);
+  const sendRef = useRef<(text: string, source?: 'text' | 'deepgram') => Promise<void>>(async () => {});
 
   const callId = session?.call_id || endSummary?.call_id || null;
   const detail = useCallDetail(organizationId, callId);
@@ -193,7 +192,7 @@ export default function TestConsole({ agent, organizationId }: { agent: Agent; o
   };
 
   /* ---------------------------------- إرسال -------------------------------- */
-  const send = async (text: string, source: 'text' | 'browser-speech' = 'text') => {
+  const send = async (text: string, source: 'text' | 'deepgram' = 'text') => {
     const utterance = text.trim();
     if (!utterance || !session || busy) return;
     const wasInterrupted = interruptedNext || Boolean(speakingMsgId);
@@ -238,38 +237,84 @@ export default function TestConsole({ agent, organizationId }: { agent: Agent; o
   };
 
   /* -------------------------------- الميكروفون ------------------------------ */
-  const toggleMic = () => {
-    const Recognition = typeof window !== 'undefined' && (window.SpeechRecognition || window.webkitSpeechRecognition);
-    if (!Recognition) {
-      push('متصفحك لا يدعم التعرف على الكلام في المتصفح — اكتب كلام المتصل نصياً', 'error');
-      return;
-    }
-    if (listening) {
-      recognitionRef.current?.stop();
-      setListening(false);
-      return;
-    }
-    const recognition = new Recognition();
-    recognition.lang = 'ar-SA';
-    recognition.continuous = false;
-    recognition.interimResults = true;
-    recognition.onresult = (event: any) => {
-      const transcript = Array.from(event.results)
-        .map((r: any) => r[0].transcript)
-        .join(' ');
-      setInput(transcript);
-      if (event.results[event.results.length - 1].isFinal) {
-        setListening(false);
-        send(transcript, 'browser-speech');
+  /*
+   * الميكروفون هنا يستخدم نفس محرّك الودجت: بثّ Deepgram على الخادم
+   * (stt_open/stt_chunk/stt_close) — لا Web Speech API، فلا تعارض بينهما
+   * ولا خطأ «already started»، والنص النهائي يصل بعد ~400ms صمت.
+   */
+  const stopMic = useCallback(() => {
+    listeningRef.current = false;
+    setListening(false);
+    liveSttRef.current?.stop();
+  }, []);
+
+  const startMic = useCallback(async () => {
+    try {
+      if (!liveSttRef.current) {
+        const stream = await navigator.mediaDevices.getUserMedia({
+          audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+        });
+        const Ctx = window.AudioContext || (window as any).webkitAudioContext;
+        if (!Ctx) throw new Error('متصفحك لا يدعم تحليل الصوت');
+        const ctx: AudioContext = new Ctx();
+        micStreamRef.current = stream;
+        micCtxRef.current = ctx;
+        if (ctx.state === 'suspended') await ctx.resume().catch(() => {});
+        const stt = new LiveStt({
+          send: (body) => api<Record<string, any>>('/api/engine/stt', { method: 'POST', orgId: organizationId, body }),
+          onPartial: (text) => setInput(text),
+          onFinal: (text) => { setInput(''); void sendRef.current(text, 'deepgram'); },
+          onReady: () => setListening(true),
+          onError: (message) => {
+            push(message || 'تعذر التعرف الصوتي على الخادم', 'error');
+            listeningRef.current = false;
+            setListening(false);
+          },
+        });
+        stt.attach(ctx, stream);
+        liveSttRef.current = stt;
       }
-    };
-    recognition.onerror = () => setListening(false);
-    recognition.onend = () => setListening(false);
-    recognitionRef.current = recognition;
-    recognition.start();
-    setListening(true);
-    if (speakingMsgId) interrupt();
+      listeningRef.current = true;
+      setListening(true);
+      const ok = await liveSttRef.current.start();
+      if (!ok) { listeningRef.current = false; setListening(false); }
+      if (speakingMsgId) interrupt();
+    } catch (err: any) {
+      const message = err?.name === 'NotAllowedError' || err?.name === 'PermissionDeniedError'
+        ? 'المتصفح منع الميكروفون — اسمح بالوصول من إعدادات الموقع'
+        : String(err?.message || 'تعذر فتح الميكروفون');
+      push(message, 'error');
+      listeningRef.current = false;
+      setListening(false);
+    }
+  }, [organizationId, push, speakingMsgId, interrupt]);
+
+  const toggleMic = () => {
+    if (listeningRef.current) stopMic();
+    else void startMic();
   };
+
+  /* مرجع الإرسال محدّث لجلسة التعرّف (تعمل خارج دورة التصيير) */
+  useEffect(() => { sendRef.current = send; });
+
+  /* لا نستمع أثناء نطق الوكيل (منع الصدى) — نستأنف بعد نهايته */
+  useEffect(() => {
+    const stt = liveSttRef.current;
+    if (!stt) return;
+    if (speakingMsgId) stt.pause();
+    else if (listeningRef.current) void stt.start();
+  }, [speakingMsgId]);
+
+  /* تنظيف كامل لموارد الميكروفون عند مغادرة الصفحة */
+  useEffect(() => () => {
+    liveSttRef.current?.dispose();
+    liveSttRef.current = null;
+    micStreamRef.current?.getTracks().forEach((t) => t.stop());
+    micStreamRef.current = null;
+    const ctx = micCtxRef.current;
+    if (ctx) void ctx.close().catch(() => {});
+    micCtxRef.current = null;
+  }, []);
 
   /* --------------------------------- التحويل -------------------------------- */
   const doTransfer = async (destinationId: string) => {

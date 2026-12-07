@@ -50,6 +50,27 @@ export class PcmCapture {
     this.startedAt = 0;
   }
 
+  /** يأخذ ما جُمع حتى الآن ويُكمل التسجيل (للبث المتدفق بإطارات قصيرة). */
+  take(): CapturedPcm | null {
+    if (!this.recording) return null;
+    const chunks = this.chunks;
+    this.chunks = [];
+    const durationMs = Math.round(performance.now() - this.startedAt);
+    this.startedAt = performance.now();
+    const total = chunks.reduce((sum, chunk) => sum + chunk.length, 0);
+    if (!total) return null;
+    const pcm = new Int16Array(total);
+    let offset = 0;
+    for (const chunk of chunks) {
+      for (let i = 0; i < chunk.length; i += 1) {
+        const sample = Math.max(-1, Math.min(1, chunk[i]));
+        pcm[offset] = sample < 0 ? sample * 0x8000 : sample * 0x7fff;
+        offset += 1;
+      }
+    }
+    return { pcm, sampleRate: this.ctx.sampleRate, durationMs };
+  }
+
   /** ينهي التسجيل ويعيد PCM16 + معدل العينات + المدة. */
   stop(): CapturedPcm | null {
     if (!this.recording) return null;

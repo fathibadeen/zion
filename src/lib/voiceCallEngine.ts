@@ -9,6 +9,7 @@
  */
 
 import { PcmCapture, pcmToBase64 } from './pcmCapture';
+import { LiveStt } from './liveStt';
 
 export type CallPhase =
   | 'idle' | 'connecting' | 'connected' | 'listening' | 'processing'
@@ -115,8 +116,12 @@ export class VoiceCallEngine {
   private rafId: number | null = null;
   private freqData: Uint8Array | null = null;
 
-  /** وضع التعرف: متصفح (Web Speech) أو خادم (Groq Whisper) عند الحجب/عدم الدعم */
-  private sttMode: 'browser' | 'server' = 'browser';
+  /**
+   * وضع التعرف: متدفق على الخادم (Deepgram — الافتراضي)، أو متصفح (Web Speech)،
+   * أو مقطع واحد على الخادم (Groq Whisper) كخطة أخيرة.
+   */
+  private sttMode: 'browser' | 'stream' | 'batch' = 'stream';
+  private liveStt: LiveStt | null = null;
   private pcmCapture: PcmCapture | null = null;
   private captureStartedAt = 0;
   private captureLastVoice = 0;
@@ -207,7 +212,7 @@ export class VoiceCallEngine {
       this.setPhase('connected');
       this.enqueueSpeech(data.greeting, data.chunks || [data.greeting]);
 
-      this.setupRecognition();
+      this.setupStt();
       this.startLevelLoop();
       // لا نفتح الميكروفون أثناء الترحيب — scheduleFinish يفتحه بعد انتهاء صوته ونافذة الصدى
       this.setPhase('connected');
@@ -283,7 +288,7 @@ export class VoiceCallEngine {
       if (raw > BARGE_LEVEL) { this.consecutiveSilence = 0; this.bargeStreak++; this.detectBargeIn(); }
       else { this.consecutiveSilence++; this.bargeStreak = 0; }
       // وضع التعرّف السحابي: VAD يحوّل الكلام إلى مقطع PCM ويُرسله للخادم (~10Hz)
-      if (this.sttMode === 'server' && performance.now() - this.lastServerTick >= 100) {
+      if (this.sttMode === 'batch' && performance.now() - this.lastServerTick >= 100) {
         this.lastServerTick = performance.now();
         this.tickServerStt(raw);
       }
@@ -298,7 +303,7 @@ export class VoiceCallEngine {
 
       // إيقاف الحلقة بعد 3 ثوانٍ صمت متواصل (بلا كلام ولا تشغيل) — استئناف عند النشاط.
       // في وضع التعرّف السحابي لا نوقفها: هي مصدر VAD الوحيد.
-      if (this.sttMode !== 'server' && this.consecutiveSilence > 36 && !this.agentSpeaking && this.micLevelSmoothed < 0.02) {
+      if (this.sttMode !== 'batch' && this.consecutiveSilence > 36 && !this.agentSpeaking && this.micLevelSmoothed < 0.02) {
         this.levelLoopActive = false;
         return;
       }
@@ -338,12 +343,63 @@ export class VoiceCallEngine {
     return shared / Math.max(1, left.size + right.size - shared) >= 0.78;
   }
 
-  /* --------------------- STT مستمر (Web Speech API) --------------------- */
+  /* --------------- STT: متدفق على الخادم أولاً (Deepgram) --------------- */
+  /**
+   * المسار الافتراضي للسمع: جلسة Deepgram متدفقة عبر الخادم — نفس ما يستخدمه
+   * الودجت. Web Speech ليس الأساس لأنه يُحجب/ينقطع ولا يعطي لهجة سعودية موثوقة.
+   */
+  private setupStt() {
+    if (!this.audioContext || !this.mediaStream) { this.sttMode = 'browser'; this.setupRecognition(); return; }
+    this.sttMode = 'stream';
+    this.liveStt = new LiveStt({
+      send: (body) => this.sttSend(body),
+      onFinal: (text, meta) => {
+        if (this.ended || this.isEchoText(text)) return;
+        this.speechStart = Date.now() - meta.durationMs;
+        this.lastSttLatency = meta.durationMs;
+        this.finalizeUtterance(text);
+      },
+      onError: () => {
+        if (this.ended) return;
+        this.networkErrors += 1;
+        this.useBrowserStt();
+      },
+    });
+    this.liveStt.attach(this.audioContext, this.mediaStream);
+  }
+
+  /** إجراء STT على الخادم — نفس عقد الودجت، بتوكن الجلسة والمفتاح على الخادم */
+  private async sttSend(body: Record<string, unknown>): Promise<Record<string, unknown>> {
+    const res = await fetch(`${this.opts.apiBase || ''}/api/engine/stt`, {
+      method: 'POST',
+      headers: this.authHeaders(),
+      body: JSON.stringify({ ...body, organization_id: this.opts.organizationId }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) return { ...data, error: data.error || `stt ${res.status}` };
+    return data;
+  }
+
+  /** احتياطي هادئ حين يتعذر البث (شبكة/مفتاح): تعرّف المتصفح أو المقطع */
+  private useBrowserStt() {
+    if (this.sttMode !== 'stream') return;
+    this.listening = false;
+    this.liveStt?.dispose();
+    this.liveStt = null;
+    const SR = (window as any).SpeechRecognition || (window as any).webkitSpeechRecognition;
+    if (!SR) { this.sttMode = 'batch'; this.startListening(); return; }
+    this.sttMode = 'browser';
+    this.setupRecognition();
+    this.setPhase(this.agentSpeaking ? 'speaking' : 'listening', { stt: 'browser' });
+    this.startListening();
+  }
+
+  /* --------------------- STT مستمر (Web Speech API — احتياطي) --------------------- */
   private setupRecognition() {
     const SR = (window as any).SpeechRecognition || (window as any).webkitSpeechRecognition;
     if (!SR) {
-      // متصفح بلا Web Speech (مثل Firefox) → تعرّف حقيقي على الخادم بنفس الميكروفون
-      this.sttMode = 'server';
+      // متصفح بلا Web Speech (مثل Firefox) → تعرّف بالمقطع على الخادم
+      this.sttMode = 'batch';
       return;
     }
     this.recognition = new SR();
@@ -426,8 +482,15 @@ export class VoiceCallEngine {
 
   startListening() {
     if (this.echoGuardActive()) return; // لا فتح للميكروفون أثناء/قبيل انتهاء صوت الوكيل
-    if (this.sttMode === 'server') {
-      // التعرّف السحابي يستخدم PCM من الميكروفون المفتوح — لا محرك متصفح
+    if (this.sttMode === 'stream') {
+      if (!this.liveStt || this.listening) return;
+      this.listening = true;
+      if (!this.agentSpeaking) this.setPhase('listening', { stt: 'deepgram' });
+      void this.liveStt.start().then((ok) => { if (!ok) this.useBrowserStt(); });
+      return;
+    }
+    if (this.sttMode === 'batch') {
+      // تعرّف بالمقطع: PCM من الميكروفون المفتوح — لا محرك متصفح
       if (!this.pcmCapture || this.listening) return;
       this.listening = true;
       this.captureLastVoice = performance.now();
@@ -439,37 +502,49 @@ export class VoiceCallEngine {
     this.listening = true;
     try { this.recognition.start(); }
     catch (e: any) {
-      // InvalidStateError = already started → تجاهل
-      if (!/InvalidState/i.test(String(e?.message || e))) {
-        this.lastError = 'تعذر بدء التعرف الصوتي — ' + String(e?.message || e);
-        this.opts.onError?.(this.lastError);
-      }
+      // «recognition has already started» يصل كـ InvalidStateError باسم لا يحتوي
+      // كلمة InvalidState في رسالته — فحص الاسم ضروري كي لا يظهر كخطأ للمستخدم.
+      if (e?.name === 'InvalidStateError' || /already started|InvalidState/i.test(String(e?.message || e))) return;
+      this.listening = false;
+      this.lastError = 'تعذر بدء التعرف الصوتي — ' + String(e?.message || e);
+      this.opts.onError?.(this.lastError);
     }
   }
   stopListening() {
     this.listening = false;
-    if (this.sttMode === 'server') { this.pcmCapture?.reset(); return; }
+    if (this.sttMode === 'stream') { this.liveStt?.pause(); return; }
+    if (this.sttMode === 'batch') { this.pcmCapture?.reset(); return; }
     try { this.recognition?.stop(); } catch { /* ignore */ }
+  }
+
+  /** فصل محرك المتصفح بلا إعادة تشغيله */
+  private stopRecognition() {
+    if (!this.recognition) return;
+    this.recognition.onresult = null; this.recognition.onerror = null; this.recognition.onend = null;
+    try { this.recognition.abort?.(); } catch { /* ok */ }
+    this.recognition = null;
   }
 
   /** تحويل للمسار السحابي حين يُحجب تعرّف المتصفح — بدل تعطيل المكالمة. */
   private useServerStt() {
-    if (this.sttMode === 'server') return;
-    this.sttMode = 'server';
+    if (this.sttMode === 'stream') return;
     this.stopListening();
-    if (this.recognition) {
-      this.recognition.onresult = null; this.recognition.onerror = null; this.recognition.onend = null;
-      try { this.recognition.abort?.(); } catch { /* ok */ }
-      this.recognition = null;
-    }
-    this.setPhase('listening', { stt: 'server' });
+    this.stopRecognition();
     this.lastError = null;
+    if (this.liveStt) {
+      this.sttMode = 'stream';
+      this.startListening();
+      this.setPhase('listening', { stt: 'deepgram' });
+      return;
+    }
+    this.sttMode = 'batch';
     this.startListening();
+    this.setPhase('listening', { stt: 'batch' });
   }
 
   /* ------------------ VAD + إرسال المقطع للتعرّف السحابي ------------------ */
   private tickServerStt(raw: number) {
-    if (this.sttMode !== 'server' || !this.listening || this.muted || this.ended || this.echoGuardActive()) {
+    if (this.sttMode !== 'batch' || !this.listening || this.muted || this.ended || this.echoGuardActive()) {
       if (this.pcmCapture?.isRecording) this.pcmCapture.reset();
       return;
     }
@@ -921,19 +996,16 @@ export class VoiceCallEngine {
     if (this.audioContext) { try { this.audioContext.close(); } catch { /* ok */ } this.audioContext = null; }
     this.analyser = null; this.freqData = null;
     // التقاط PCM (مسار STT السحابي)
+    if (this.liveStt) { this.liveStt.dispose(); this.liveStt = null; }
     if (this.pcmCapture) { this.pcmCapture.dispose(); this.pcmCapture = null; }
-    this.sttMode = 'browser';
+    this.sttMode = 'stream';
     this.captureStartedAt = 0;
     this.captureLastVoice = 0;
     this.lastServerTick = 0;
     // MediaStream
     if (this.mediaStream) { for (const t of this.mediaStream.getAudioTracks()) t.stop(); this.mediaStream = null; }
     // Recognition
-    if (this.recognition) {
-      this.recognition.onresult = null; this.recognition.onerror = null; this.recognition.onend = null;
-      try { this.recognition.stop(); } catch { /* ok */ }
-      this.recognition = null;
-    }
+    this.stopRecognition();
     // Audio queue
     for (const q of this.queue) {
       if (q.audio) { q.audio.pause(); q.audio.onended = null; q.audio.onerror = null; q.audio.src = ''; }
