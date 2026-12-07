@@ -138,7 +138,9 @@ export function PricingSection() {
 
 export function SectorTemplatesSection() {
   const { data } = useQuery<Template[]>({ queryKey: ['landing-templates'], queryFn: () => api<Template[]>('/api/sector-templates') });
-  const templates = (data || []).slice(0, 9);
+  // بيانات قد لا تكون مصفوفة (استجابة غير JSON من استضافة ثابتة بلا /api)
+  // — كان `(data || [])` يمرّر {} فيرمي slice ويُفرغ الصفحة بالكامل.
+  const templates = Array.isArray(data) ? data.slice(0, 9) : [];
 
   return (
     <Section id="templates">
@@ -169,7 +171,7 @@ export function SectorTemplatesSection() {
       </div>
       <Reveal>
         <div className="mt-6 text-center">
-          <Link to="/templates"><Button variant="outline" icon={<Sparkles className="h-4 w-4" />}>كل القوالب ({(data || []).length})</Button></Link>
+          <Link to="/templates"><Button variant="outline" icon={<Sparkles className="h-4 w-4" />}>كل القوالب ({Array.isArray(data) ? data.length : 0})</Button></Link>
         </div>
       </Reveal>
     </Section>
