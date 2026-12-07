@@ -4,6 +4,7 @@ import './index.css';
 import App from './App.tsx';
 import { handleGoogleRedirect } from './lib/googleAuth.ts';
 import { ThemeProvider, getInitialTheme } from './contexts/ThemeContext.tsx';
+import ErrorBoundary from './components/ErrorBoundary.tsx';
 
 handleGoogleRedirect();
 
@@ -16,8 +17,11 @@ handleGoogleRedirect();
 
 createRoot(document.getElementById('root')!).render(
   <StrictMode>
-    <ThemeProvider>
-      <App />
-    </ThemeProvider>
+    {/* الحدّ الأعلى: يلتقط أيضًا أخطاء المزوّدات وتحميل الحِزم، فلا تبقى الصفحة فارغة */}
+    <ErrorBoundary label="root">
+      <ThemeProvider>
+        <App />
+      </ThemeProvider>
+    </ErrorBoundary>
   </StrictMode>
 );

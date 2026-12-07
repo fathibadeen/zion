@@ -6,6 +6,7 @@ import { ThemeProvider } from './contexts/ThemeContext';
 import { AuthProvider } from './contexts/AuthContext';
 import { OrgProvider } from './contexts/OrgContext';
 import ProtectedRoute from './components/ProtectedRoute';
+import ErrorBoundary from './components/ErrorBoundary';
 import AppShell from './components/layout/AppShell';
 const Landing = lazy(() => import('./pages/Landing'));
 import Login from './pages/Login';
@@ -97,6 +98,19 @@ function ScrollToTop() {
   return null;
 }
 
+/* أي خطأ داخل صفحة يعرض شاشة خطأ بدل إفراغ الشاشة، ويُعاد المحاولة تلقائيًا عند تغيير المسار */
+function RouteErrorBoundary({ children }: { children: ReactNode }) {
+  const location = useLocation();
+  return (
+    <ErrorBoundary
+      label={`route:${location.pathname}`}
+      resetKey={`${location.pathname}${location.search}`}
+    >
+      {children}
+    </ErrorBoundary>
+  );
+}
+
 export default function App({ children }: { children?: ReactNode }) {
   return (
     <QueryClientProvider client={queryClient}>
@@ -106,6 +120,7 @@ export default function App({ children }: { children?: ReactNode }) {
           <OrgProvider>
             <BrowserRouter>
               <ScrollToTop />
+              <RouteErrorBoundary>
               <Routes>
                 {/* لوحة العميل (الشركات) */}
                 <Route path="/" element={<Landing />} />
@@ -195,6 +210,7 @@ export default function App({ children }: { children?: ReactNode }) {
 
                 <Route path="*" element={<NotFound />} />
               </Routes>
+              </RouteErrorBoundary>
               {children}
             </BrowserRouter>
           </OrgProvider>
