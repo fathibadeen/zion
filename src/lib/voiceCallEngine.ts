@@ -55,8 +55,12 @@ const MIN_SPEECH_MS = 320;
 /** لا تُحتسب مقاطعة قبل مرور هذه المدة من أول صوت للوكيل (نقرة السماعة/بداية المقطع) */
 const BARGE_GUARD_MS = 380;
 const MIC_LEVEL_DECAY = 0.82;
-/** نافذة صمت بعد نطق الوكيل قبل إعادة فتح الميكروفون — تمنع سماعه لنفسه */
-const ECHO_GUARD_MS = 950;
+/**
+ * نافذة صمت بعد نطق الوكيل قبل إعادة فتح الميكروفون.
+ * 300ms (كانت 950): إلغاء الصدى في المتصفح مفعّل، وطبقة النص على الخادم تحمي
+ * من التسريب — فالثانية الكاملة كانت تؤخر سماع المتصل بلا فائدة محسوسة.
+ */
+const ECHO_GUARD_MS = 300;
 /** عتبة طاقة المقاطعة: أعلى من الصدى والضجيج، وتتطلب إطارين متتاليين */
 const BARGE_LEVEL = 0.16;
 /** محاولات إعادة فتح جلسة Deepgram قبل التحويل للتعرّف بالمقطع */
@@ -323,6 +327,8 @@ export class VoiceCallEngine {
     if (!this.audioContext || !this.mediaStream) { this.sttMode = 'batch'; return; }
     this.sttMode = 'stream';
     this.openStream();
+    // فتح مقبس Deepgram أثناء الترحيب: أول كلمة من المتصل لا تدفع ثمن الاتصال
+    this.liveStt?.prewarm();
   }
 
   private openStream() {
@@ -330,6 +336,9 @@ export class VoiceCallEngine {
     this.liveStt?.dispose();
     this.liveStt = new LiveStt({
       send: (body) => this.sttSend(body),
+      // نفس الميكروفون والمعالج: لا ScriptProcessor ثانٍ على الجهاز
+      capture: this.pcmCapture || undefined,
+      chunkMs: 100,
       onFinal: (text, meta) => {
         if (this.ended) return;
         this.sttRetries = 0;
@@ -438,7 +447,7 @@ export class VoiceCallEngine {
 
   /* ------------------------------ الاستماع ------------------------------ */
 
-  startListening() {
+  startListening(primePcm?: Int16Array | null) {
     if (this.ended || !this.session || this.muted) return;
     if (this.echoGuardActive()) return;
     if (this.sttMode === 'batch') {
@@ -452,7 +461,7 @@ export class VoiceCallEngine {
     if (!this.liveStt || this.listening) return;
     this.listening = true;
     if (!this.agentSpeaking) this.setPhase('listening', { stt: 'deepgram' });
-    void this.liveStt.start().then((ok) => { if (!ok && this.listening) this.recoverStt(); });
+    void this.liveStt.start(primePcm).then((ok) => { if (!ok && this.listening) this.recoverStt(); });
   }
 
   stopListening() {
@@ -513,14 +522,18 @@ export class VoiceCallEngine {
     if (!this.agentSpeaking || this.muted) return;
     if (Date.now() - this.agentAudioStart < BARGE_GUARD_MS) return;
     if (this.bargeStreak < 2) return;
+    // أهم تفصيل في المقاطعة: أول 700ms من كلام المتصل مرّت قبل أن نكتشفها.
+    // نأخذها من حلقة ما قبل الكلام ونُرسلها مع أول مقطع، فلا تُبتر أول كلمة.
+    const prime = this.pcmCapture?.takePreroll(700)?.pcm || null;
     this.bargeIns++;
     this.interruptTurn();
     this.setPhase('interrupted', { bargeIn: true });
-    this.startListening();
+    this.startListening(prime);
   }
 
   /** يقطع الرد الجاري على الخادم والسماعة معاً ويجهّز جيلاً جديداً. */
   private interruptTurn() {
+    this.pcmCapture?.stopPreroll();
     if (this.turnAbort) {
       try { this.turnAbort.abort('barge-in'); } catch { /* ok */ }
       this.turnAbort = null;
@@ -655,6 +668,8 @@ export class VoiceCallEngine {
     this.lastAgentSpeechEnd = 0;
     // الميكروفون يُقفل قبل جدولة الصوت — لا يسمع الوكيل نفسه أبداً
     this.stopListening();
+    // نجمع آخر 1.4s من صوت المتصل أثناء النطق، جاهزة للحظة المقاطعة
+    this.pcmCapture?.startPreroll(1400);
     this.setPhase('speaking');
     this.wakeLevelLoop();
   }
@@ -678,9 +693,11 @@ export class VoiceCallEngine {
       this.agentSpeaking = false;
       this.agentAudioStart = 0;
       this.lastAgentSpeechEnd = Date.now();
+      this.pcmCapture?.stopPreroll();
       if (this.session) this.setPhase(this.muted ? 'muted' : 'listening');
       if (!this.muted && this.session && !this.ended) {
-        window.setTimeout(() => this.startListening(), ECHO_GUARD_MS + 60);
+        // 320ms فقط بعد آخر صوت (كانت ~1010ms) — الميكروفون يعود حياً فوراً
+        window.setTimeout(() => this.startListening(), ECHO_GUARD_MS + 20);
       }
       this.pingDiagnostics();
     }, remaining + 80);

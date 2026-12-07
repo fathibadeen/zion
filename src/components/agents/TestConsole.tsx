@@ -60,6 +60,8 @@ export default function TestConsole({ agent, organizationId }: { agent: Agent; o
   const [transferring, setTransferring] = useState(false);
   const [listening, setListening] = useState(false);
   const [elapsed, setElapsed] = useState(0);
+  /* أرقام حيّة بدل «الإحساس»: زمن أول صوت وزمن النص النهائي وعدد المقاطعات */
+  const [latency, setLatency] = useState<{ ttfa: number | null; sttFinal: number | null; bargeIns: number }>({ ttfa: null, sttFinal: null, bargeIns: 0 });
 
   const cancelRef = useRef(false);
   const [ttsMode, setTtsMode] = useState<'provider' | null>(null);
@@ -74,8 +76,14 @@ export default function TestConsole({ agent, organizationId }: { agent: Agent; o
   const liveSttRef = useRef<LiveStt | null>(null);
   const micStreamRef = useRef<MediaStream | null>(null);
   const micCtxRef = useRef<AudioContext | null>(null);
+  const micAnalyserRef = useRef<AnalyserNode | null>(null);
   const listeningRef = useRef(false);
   const sendRef = useRef<(text: string, source?: 'text' | 'deepgram') => Promise<void>>(async () => {});
+  /* كشف المقاطعة الصوتية (طاقة الميكروفون) أثناء نطق الوكيل */
+  const speakingRef = useRef<string | null>(null);
+  const agentAudioStartRef = useRef(0);
+  const bargeStreakRef = useRef(0);
+  const levelDataRef = useRef<Uint8Array | null>(null);
 
   const callId = session?.call_id || endSummary?.call_id || null;
   const detail = useCallDetail(organizationId, callId);
@@ -180,6 +188,7 @@ export default function TestConsole({ agent, organizationId }: { agent: Agent; o
   /* --------------------------------- المقاطعة ------------------------------- */
   /** مقاطعة واحدة: تُغلق بث الدورة على الخادم وتُسكت كل صوت مجدول. */
   const interrupt = () => {
+    liveSttRef.current?.stopPreroll();
     cancelRef.current = true;
     turnAbortRef.current?.abort('barge-in');
     turnAbortRef.current = null;
@@ -194,6 +203,10 @@ export default function TestConsole({ agent, organizationId }: { agent: Agent; o
     push('أوقفت الرد الجاري (البث والصوت) — الدورة القادمة تُرسل كمقاطعة', 'info');
   };
 
+  /* مرجع محدّث لآخر interrupt — حلقة الطاقة تعمل خارج دورة التصيير */
+  const interruptRef = useRef(interrupt);
+  useEffect(() => { interruptRef.current = interrupt; });
+
   /* ---------------------------------- إرسال -------------------------------- */
   const send = async (text: string, source: 'text' | 'deepgram' = 'text') => {
     const utterance = text.trim();
@@ -206,6 +219,8 @@ export default function TestConsole({ agent, organizationId }: { agent: Agent; o
     setInput('');
     setBusy(true);
     setMessages((prev) => [...prev, { id: `c-${Date.now()}`, speaker: 'caller', text: utterance }]);
+    const sentAt = performance.now();
+    let firstAudioSeen = false;
 
     const msgId = `a-${Date.now()}`;
     const abort = new AbortController();
@@ -232,6 +247,11 @@ export default function TestConsole({ agent, organizationId }: { agent: Agent; o
       }, {
         onSession: (id) => { if (id) rtSessionRef.current = id; },
         onAudio: (audio) => {
+          if (!firstAudioSeen) {
+            firstAudioSeen = true;
+            agentAudioStartRef.current = Date.now();
+            setLatency((prev) => ({ ...prev, ttfa: Math.round(performance.now() - sentAt) }));
+          }
           reply = `${reply} ${audio.text}`.trim();
           const text = reply;
           setMessages((prev) => (
@@ -292,10 +312,24 @@ export default function TestConsole({ agent, organizationId }: { agent: Agent; o
         micStreamRef.current = stream;
         micCtxRef.current = ctx;
         if (ctx.state === 'suspended') await ctx.resume().catch(() => {});
+        /* محلّل الطاقة: أساس المقاطعة الصوتية في شاشة الاختبار (كما في الودجت) */
+        try {
+          const source = ctx.createMediaStreamSource(stream);
+          const analyser = ctx.createAnalyser();
+          analyser.fftSize = 512;
+          analyser.smoothingTimeConstant = 0.6;
+          source.connect(analyser);
+          micAnalyserRef.current = analyser;
+          levelDataRef.current = new Uint8Array(analyser.frequencyBinCount);
+        } catch { /* التحليل اختياري */ }
         const stt = new LiveStt({
           send: (body) => api<Record<string, any>>('/api/engine/stt', { method: 'POST', orgId: organizationId, body }),
           onPartial: (text) => setInput(text),
-          onFinal: (text) => { setInput(''); void sendRef.current(text, 'deepgram'); },
+          onFinal: (text, meta) => {
+            setInput('');
+            setLatency((prev) => ({ ...prev, sttFinal: meta.latencyMs }));
+            void sendRef.current(text, 'deepgram');
+          },
           onReady: () => setListening(true),
           onError: (message) => {
             push(message || 'تعذر التعرف الصوتي على الخادم', 'error');
@@ -329,13 +363,51 @@ export default function TestConsole({ agent, organizationId }: { agent: Agent; o
   /* مرجع الإرسال محدّث لجلسة التعرّف (تعمل خارج دورة التصيير) */
   useEffect(() => { sendRef.current = send; });
 
-  /* لا نستمع أثناء نطق الوكيل (منع الصدى) — نستأنف بعد نهايته */
+  /*
+   * أثناء نطق الوكيل: نتوقف عن الإرسال (منع الصدى) لكن نجمع آخر 1.4s من صوت
+   * المتصل، ونراقب طاقته. طاقة متصاعدة ≥150ms = مقاطعة حقيقية: يُقطع الصوت
+   * والرد معاً، ويُرسَل ما قبل المقاطعة فلا تُبتر أول كلمة. نفس سلوك الودجت.
+   */
   useEffect(() => {
     const stt = liveSttRef.current;
-    if (!stt) return;
-    if (speakingMsgId) stt.pause();
-    else if (listeningRef.current) void stt.start();
+    speakingRef.current = speakingMsgId;
+    if (speakingMsgId) {
+      agentAudioStartRef.current = Date.now();
+      // يوقف الإرسال (منع الصدى) لكن **يُبقي جلسة Deepgram مفتوحة** للاستئناف الفوري
+      stt?.pause();
+      stt?.startPreroll(1400);
+    } else {
+      stt?.stopPreroll();
+      bargeStreakRef.current = 0;
+      if (listeningRef.current) void stt?.start();
+    }
   }, [speakingMsgId]);
+
+  useEffect(() => {
+    const id = window.setInterval(() => {
+      if (!speakingRef.current) return;
+      const analyser = micAnalyserRef.current;
+      const data = levelDataRef.current;
+      if (!analyser || !data) return;
+      if (Date.now() - agentAudioStartRef.current < 380) return;
+      analyser.getByteFrequencyData(data as any);
+      let sum = 0;
+      for (let i = 2; i < 48 && i < data.length; i += 1) sum += data[i];
+      const level = sum / (46 * 255);
+      bargeStreakRef.current = level > 0.22 ? bargeStreakRef.current + 1 : 0;
+      if (bargeStreakRef.current < 3) return;
+      bargeStreakRef.current = 0;
+      const stt = liveSttRef.current;
+      // نأخذ ما قبل المقاطعة قبل أن يُفرّغه interrupt()
+      stt?.prime(700);
+      setLatency((prev) => ({ ...prev, bargeIns: prev.bargeIns + 1 }));
+      interruptRef.current?.();
+      listeningRef.current = true;
+      setListening(true);
+      void stt?.start();
+    }, 50);
+    return () => window.clearInterval(id);
+  }, []);
 
   /* تنظيف كامل لموارد الميكروفون عند مغادرة الصفحة */
   useEffect(() => () => {
@@ -444,7 +516,9 @@ export default function TestConsole({ agent, organizationId }: { agent: Agent; o
         </div>
         <div className="hidden items-center gap-2 sm:flex">
           <Badge tone="slate">جيل الرد: {messages.filter((m) => m.speaker === 'agent').length}</Badge>
-          {messages.some((m) => m.cancelledAt != null) && <Badge tone="amber">مقاطعة ✓</Badge>}
+          {latency.ttfa != null && <Badge tone="slate">أول صوت {(latency.ttfa / 1000).toFixed(2)}s</Badge>}
+          {latency.sttFinal != null && <Badge tone="slate">STT {latency.sttFinal}ms</Badge>}
+          {(latency.bargeIns > 0 || messages.some((m) => m.cancelledAt != null)) && <Badge tone="amber">مقاطعة ✓{latency.bargeIns > 0 ? ` ×${latency.bargeIns}` : ''}</Badge>}
         </div>
         <div className="flex-1" />
         <div className="flex items-center gap-2">

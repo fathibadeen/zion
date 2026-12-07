@@ -20,9 +20,12 @@ import { GroqWhisperSTT, GROQ_STT_MODEL } from './providers/stt.js';
 
 const STREAMS = new Map();
 const MAX_STREAMS = 80;           // سقف عام للذاكرة (كل جلسة مقبس واحد)
-const IDLE_TIMEOUT_MS = 45_000;   // جلسة بلا صوت تُغلق تلقائيًا
-const MAX_SESSION_MS = 5 * 60_000; // سقف الخطة: 5 دقائق/جلسة
-const MAX_SESSION_BYTES = 12 * 1024 * 1024; // حماية من إساءة الاستخدام
+const IDLE_TIMEOUT_MS = 120_000;  // جلسة بلا صوت تُغلق تلقائيًا (بعد كل مكالمة مقطوعة)
+// الجلسة الواحدة تخدم المكالمة كلها: إعادة الفتح عند كل دور كانت تضيف
+// 100–300ms قبل أول نص. KeepAlive يحميها من إغلاق Deepgram للصمت الطويل.
+const MAX_SESSION_MS = 20 * 60_000;
+const MAX_SESSION_BYTES = 48 * 1024 * 1024; // 16kHz أحادي ≈ 25 دقيقة سمع
+const KEEPALIVE_MS = 4_000;
 const MAX_PARTIAL_CHARS = 400;
 const DEBUG = process.env.STT_DEBUG === '1';
 const debug = (...args) => { if (DEBUG) console.log('[stt-live]', ...args); };
@@ -31,6 +34,22 @@ const debug = (...args) => { if (DEBUG) console.log('[stt-live]', ...args); };
 export function liveSttAvailable() {
   return Boolean(process.env.DEEPGRAM_API_KEY);
 }
+
+/**
+ * نبضة حياة دورية: كل جلسة بلا صوت منذ 4 ثوانٍ تُرسل KeepAlive.
+ * بلا هذا، يجلس الوكيل 12 ثانية يشرح → يُغلق Deepgram المقبس → يُعاد فتحه
+ * في الدور التالي (زمن إضافي + أول كلمة قد تُفقد). المؤقّت unref كي لا يمنع
+ * العملية من الخروج (اختبارات/دوال serverless).
+ */
+const keepAliveTimer = setInterval(() => {
+  const now = Date.now();
+  for (const state of STREAMS.values()) {
+    if (state.closed) continue;
+    if (now - state.lastAt < KEEPALIVE_MS) continue;
+    try { state.stream.keepAlive?.(); } catch { /* الجلسة انتهت */ }
+  }
+}, KEEPALIVE_MS);
+keepAliveTimer.unref?.();
 
 function newId() {
   return `stt_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
@@ -75,9 +94,11 @@ async function consumeEvents(state) {
           state.lastAt = Date.now();
           debug('final', clean, event.speech_final ? '(speech_final)' : '');
         }
-        // speech_final = نهاية كلام عند endpointing (~400ms) — أسرع بكثير من
-        // UtteranceEnd (1200ms) ويمنح الودجت إشارة الدور بدل مؤقّته المحلي.
-        if (event.speech_final) state.utteranceEnd = true;
+        // مهم: speech_final يعني «توقف قصير بعد endpointing (300ms)» — وقد
+        // يكون فاصلاً داخل الجملة («أهلاً بك في…» ثم «معك عبدالله»). إعلانه
+        // نهاية دور يقطع كلام المتصل. نُرسله منفصلاً، ونهاية الدور تبقى
+        // UtteranceEnd الحقيقية (صمت ~1s منذ آخر كلمة).
+        if (event.speech_final) state.speechPause = true;
       } else if (event.type === 'utterance_end') {
         state.utteranceEnd = true;
         state.lastAt = Date.now();
@@ -121,6 +142,7 @@ export async function openLiveStream({ sampleRate = 48000, language = 'ar-SA', o
     allText: [],
     partial: '',
     utteranceEnd: false,
+    speechPause: false,
     error: null,
     closed: false,
     bytes: 0,
@@ -129,7 +151,16 @@ export async function openLiveStream({ sampleRate = 48000, language = 'ar-SA', o
   STREAMS.set(id, state);
   void consumeEvents(state);
   sweep();
-  return { stream_id: id, sample_rate: rate, language, provider: 'deepgram', model: provider.modelName };
+  return {
+    stream_id: id,
+    sample_rate: rate,
+    language,
+    provider: 'deepgram',
+    model: provider.modelName,
+    // للتشخيص من العميل: هل اللهجة مُعزَّزة بمصطلحات؟ وكم ms ينتظر نهاية الدور؟
+    keyterms: Array.isArray(provider.keyterms) ? provider.keyterms.length : 0,
+    endpointing_ms: provider.endpointing || null,
+  };
 }
 
 function drain(state) {
@@ -137,12 +168,14 @@ function drain(state) {
     partial: state.partial,
     finals: state.finals.slice(),
     utterance_end: state.utteranceEnd,
+    speech_pause: state.speechPause,
     text: collectedText(state),
     error: state.error,
     closed: state.closed,
   };
   state.finals = [];
   state.utteranceEnd = false;
+  state.speechPause = false;
   state.error = null;
   return payload;
 }

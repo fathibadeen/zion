@@ -86,7 +86,8 @@ export async function* runTurn({
   let pipelineError = null;
   let aborted = false;
 
-  const assembler = new SentenceAssembler({ maxChars, firstMinChars: 2 });
+  // أول مقطع ≤ 56 حرفاً: زمن أول صوت لا ينتظر اكتمال جملة كاملة (180 حرفاً).
+  const assembler = new SentenceAssembler({ maxChars, firstMinChars: 2, firstMaxChars: 56 });
 
   const tokenInput = {
     systemPrompt,

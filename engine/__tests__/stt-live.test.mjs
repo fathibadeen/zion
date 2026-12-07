@@ -59,8 +59,15 @@ test('البث: فتح ثم وسيط/نهائي ثم نهاية كلام ثم إ
   await settle();
   const ended = pushLiveAudio(opened.stream_id, Buffer.alloc(640));
   assert.deepEqual(ended.finals, ['أبغى موعد']);
-  assert.equal(ended.utterance_end, true, 'speech_final يجب أن يُعلن نهاية الكلام فورًا');
+  assert.equal(ended.utterance_end, false, 'speech_final وقفة مؤقتة لا نهاية دور');
+  assert.equal(ended.speech_pause, true);
   assert.equal(ended.text, 'أبغى موعد');
+
+  // UtteranceEnd وحدها تعني أن المتصل انتهى (صمت ~1s منذ آخر كلمة)
+  socket.emit({ type: 'UtteranceEnd', channel: [] });
+  await settle();
+  const turnEnd = pushLiveAudio(opened.stream_id, Buffer.alloc(640));
+  assert.equal(turnEnd.utterance_end, true, 'UtteranceEnd هي نهاية الدور');
 
   // القراءة التالية لا تعيد نفس النهائي مرة ثانية
   const again = pushLiveAudio(opened.stream_id, Buffer.alloc(640));

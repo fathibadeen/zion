@@ -39,13 +39,33 @@ export class SentenceAssembler {
    * firstMinChars: حد أدنى أقصر للمقطع **الأول** فقط — يسمح بنطق مقدمة قصيرة
    * («أبشر»، «ولا يهمك») قبل اكتمال بقية الرد، فيتقدّم أول صوت مئات الأجزاء من الثانية.
    */
-  constructor({ maxChars = 180, minChars = 12, firstMinChars } = {}) {
+  constructor({ maxChars = 180, minChars = 12, firstMinChars, firstMaxChars } = {}) {
     this.maxChars = maxChars;
     this.minChars = minChars;
     this.firstMinChars = Number.isFinite(firstMinChars) ? Math.max(1, firstMinChars) : minChars;
+    // سقف طول المقطع الأول: جملة طويلة بلا فاصلة كانت تؤجّل أول صوت حتى
+    // اكتمال 180 حرفاً + توليدها. قصّها عند أول كلمة بعد 56 حرفاً يُسمع الوكيل
+    // أسرع بلا أن يُقطع في منتصف كلمة، وبقيّة الجملة تكمل في المقطع التالي.
+    this.firstMaxChars = Number.isFinite(firstMaxChars) && firstMaxChars > 0 ? Math.floor(firstMaxChars) : null;
     this.buffer = '';
     this.index = 0;
     this.closed = false;
+  }
+
+  /**
+   * حدّ قصّ مبكّر للمقطع الأول فقط (عند مسافة، لا داخل كلمة).
+   * يعيد -1 إن لم يكن القصّ ممكناً الآن.
+   */
+  _firstCutBoundary(offset = 0) {
+    if (this.index !== 0 || !this.firstMaxChars) return -1;
+    if (this.buffer.length <= this.firstMaxChars) return -1;
+    const minPiece = Math.max(12, this.firstMinChars, offset);
+    const before = this.buffer.lastIndexOf(' ', this.firstMaxChars);
+    if (before >= minPiece) return before;
+    if (offset > 0) return -1; // لا نُعيد نفس الحد مرتين (حلقة لا نهائية)
+    const after = this.buffer.indexOf(' ', this.firstMaxChars);
+    if (after > 0 && after <= this.maxChars) return after;
+    return -1;
   }
 
   /**
@@ -59,8 +79,11 @@ export class SentenceAssembler {
     const ready = [];
     let searchFrom = 0;
     for (;;) {
-      const boundary = this._boundary(searchFrom);
-      if (boundary < 0) break;
+      let boundary = this._boundary(searchFrom);
+      if (boundary < 0) {
+        boundary = this._firstCutBoundary(searchFrom);
+        if (boundary < 0) break;
+      }
       const piece = trimSegment(this.buffer.slice(0, boundary + 1));
       const rest = this.buffer.slice(boundary + 1);
       const minAllowed = this.index === 0 ? this.firstMinChars : this.minChars;

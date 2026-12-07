@@ -14,6 +14,28 @@
 export const DEEPGRAM_DEFAULT_MODEL = 'nova-3';
 export const DEEPGRAM_DEFAULT_LANGUAGE = 'ar-SA';
 
+/**
+ * مفردات سعودية تُرفَع أولويتها داخل Deepgram (Keyterm Prompting).
+ *
+ * لماذا: نموذج عام يفهم «موعد» و«عيادة» لكنه يخطئ في الأسماء المحلية
+ * والمصطلحات التجارية (تأمين، بوليصة، فرع، الرياض…) فيقلبها كلمات قريبة
+ * صوتياً. رفع أولوية ~20 مصطلحاً يقلّل هذا الخطأ بلا تغيير النموذج ولا اللهجة.
+ * يمكن استبدالها كلياً عبر `DEEPGRAM_KEYTERMS` (مفصولة بفواصل)، وتعطيلها بقيمة `-`.
+ */
+export const SAUDI_KEYTERMS = [
+  'الرياض', 'جدة', 'الدمام', 'مكة', 'المدينة', 'الخبر', 'أبها', 'بريدة',
+  'موعد', 'حجز', 'تأمين', 'بوليصة', 'عيادة', 'طبيب', 'استشارة', 'فاتورة',
+  'فرع', 'دوام', 'تحويل', 'العميل',
+];
+
+/** يقرأ قائمة مصطلحات من متغيّر بيئة، أو الافتراضية. `-` تعطّل الميزة. */
+export function parseKeyterms(value) {
+  if (value == null) return SAUDI_KEYTERMS;
+  const raw = String(value).trim();
+  if (!raw || raw === '-') return [];
+  return raw.split(',').map((t) => t.trim()).filter(Boolean).slice(0, 90);
+}
+
 /** معدلات العينات التي يقبلها Deepgram للبث بـ linear16. */
 export const DEEPGRAM_SAMPLE_RATES = [8000, 16000, 22050, 24000, 32000, 44100, 48000];
 
@@ -32,9 +54,10 @@ export function buildDeepgramUrl({
   sampleRate = 16000,
   encoding = 'linear16',
   interimResults = true,
-  utteranceEndMs = 1200,
-  endpointing = 400,
+  utteranceEndMs = 1000,
+  endpointing = 300,
   vadEvents = true,
+  keyterms = [],
 } = {}) {
   const params = new URLSearchParams({
     model,
@@ -45,12 +68,22 @@ export function buildDeepgramUrl({
     interim_results: String(Boolean(interimResults)),
     smart_format: 'true',
     punctuate: 'true',
+    filler_words: 'false',
     vad_events: String(Boolean(vadEvents)),
     // Deepgram يرفض utterance_end_ms ≤ 1000 برفض الاتصال (إغلاق 1006) —
     // كان 1000 هنا فلا يعمل البث الحقيقي رغم نجاح المقبس الوهمي.
-    utterance_end_ms: String(Math.max(1001, Number(utteranceEndMs) || 1200)),
+    utterance_end_ms: String(Math.max(1001, Number(utteranceEndMs) || 1000)),
+    // 300ms بدل 400: نهاية الدور أقرب بحسّاسية Deepgram النموذجية،
+    // والذيل المتكرر يعالجه العميل (looksIncomplete) فيمدّ المهلة عند الحاجة.
     endpointing: String(endpointing),
   });
+  // Keyterm Prompting مدعوم على Nova-3 فقط؛ إرساله لنموذج آخر يُرفض الاتصال.
+  if (/nova-3/i.test(String(model)) && Array.isArray(keyterms)) {
+    for (const term of keyterms) {
+      const clean = String(term || '').trim();
+      if (clean) params.append('keyterm', clean);
+    }
+  }
   return `wss://api.deepgram.com/v1/listen?${params.toString()}`;
 }
 
@@ -85,6 +118,8 @@ export class DeepgramStreamingSTT {
     language = process.env.DEEPGRAM_LANGUAGE || DEEPGRAM_DEFAULT_LANGUAGE,
     sampleRate = 16000,
     encoding = 'linear16',
+    endpointing = Number(process.env.DEEPGRAM_ENDPOINTING_MS) || 300,
+    keyterms = parseKeyterms(process.env.DEEPGRAM_KEYTERMS),
     WebSocketImpl = globalThis.WebSocket,
     maxReconnects = 3,
     log = console,
@@ -94,6 +129,8 @@ export class DeepgramStreamingSTT {
     this.language = language;
     this.sampleRate = sampleRate;
     this.encoding = encoding;
+    this.endpointing = endpointing;
+    this.keyterms = keyterms;
     this.WebSocketImpl = WebSocketImpl;
     this.maxReconnects = maxReconnects;
     this.log = log;
@@ -120,7 +157,29 @@ export class DeepgramStreamingSTT {
   }
 
   url() {
-    return buildDeepgramUrl({ model: this.model, language: this.language, sampleRate: this.sampleRate, encoding: this.encoding });
+    return buildDeepgramUrl({
+      model: this.model,
+      language: this.language,
+      sampleRate: this.sampleRate,
+      encoding: this.encoding,
+      endpointing: this.endpointing,
+      keyterms: this.keyterms,
+    });
+  }
+
+  /**
+   * إبقاء الاتصال حياً بلا صوت (أثناء نطق الوكيل).
+   * Deepgram يغلق المقبس بعد ~10 ثوانٍ صمت؛ مقطع طويل للوكيل كان يُسقط
+   * الجلسة فيُعاد فتحها في الدور التالي (زمن + احتمال فقدان أول كلمة).
+   */
+  keepAlive() {
+    if (!this.ws || this.closed) return false;
+    try {
+      this.ws.send(JSON.stringify({ type: 'KeepAlive' }));
+      return true;
+    } catch {
+      return false;
+    }
   }
 
   _push(event) {
@@ -239,6 +298,8 @@ export class DeepgramStreamingSTT {
       model: this.model,
       language: this.language,
       first_interim_ms: this.firstInterimAt && this.startedAt ? this.firstInterimAt - this.startedAt : null,
+      endpointing_ms: this.endpointing,
+      keyterms: this.keyterms.length,
       reconnects: this.reconnects,
       errors: this.errors,
     };

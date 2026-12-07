@@ -10,6 +10,28 @@ import {
   ORPHEUS_PCM_RATE,
 } from '../realtime/orpheus-pipeline.js';
 import { pcmToWav } from '../audio.js';
+import { SentenceAssembler } from '../realtime/sentences.js';
+
+/* --------------------- أول مقطع: زمن أول صوت أقل --------------------- */
+
+test('أول مقطع يُقصّ عند كلمة قبل أن تكتمل الجملة الطويلة', () => {
+  const assembler = new SentenceAssembler({ maxChars: 180, firstMinChars: 2, firstMaxChars: 56 });
+  let ready = [];
+  for (const token of ['أهلاً ', 'وسهلاً ', 'في ', 'عيادة ', 'النور ', 'الرياض ', 'أقدر ', 'أساعدك ', 'في ', 'حجز ', 'موعد ', 'أو ', 'استفسار ', 'عن ', 'التأمين']) {
+    ready = ready.concat(assembler.push(token));
+  }
+  assert.equal(ready.length, 1, 'يجب أن يُصدر المقطع الأول قبل نهاية النص');
+  assert.ok(ready[0].text.length <= 56, 'المقطع الأول لا يتجاوز السقف');
+  assert.ok(!ready[0].text.endsWith(' '), 'القص عند مسافة لا داخل كلمة');
+  const rest = assembler.flush().map((s) => s.text).join(' ');
+  assert.ok(rest.includes('التأمين'), 'الباقي لا يُفقد');
+});
+
+test('بلا firstMaxChars يبقى السلوك كما كان (لا قصّ مبكر)', () => {
+  const assembler = new SentenceAssembler({ maxChars: 180, firstMinChars: 2 });
+  const ready = assembler.push('هذه جملة طويلة جداً بلا علامة وقف حتى الآن ولا يجب أن تُقصّ قبل اكتمالها أبداً');
+  assert.equal(ready.length, 0);
+});
 
 /* ------------------------------ تقسيم العبارات ------------------------------ */
 

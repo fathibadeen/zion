@@ -44,10 +44,15 @@
 
   /* نافذة صمت بعد نطق الوكيل قبل إعادة فتح الميكروفون — تمنع تفسير ذيل صوته
      من السماعة (صدى/ارتداد) كلاماً للمتصل */
-  var ECHO_GUARD_MS = 1000;
-  /* مهلة سماح بعد «نهاية كلام» من Deepgram: وقفة قصيرة عند فاصلة لا تقطع
-     الجملة. أي نص جديد داخل المهلة يُكمل نفس الجملة. */
-  var STREAM_END_GRACE_MS = 300;
+  /* 350ms (كانت 1000): إلغاء الصدى مفعّل في المتصفح + طبقة نصية على الخادم،
+     فالثانية الكاملة كانت صمتاً ميتاً بعد كل رد. */
+  var ECHO_GUARD_MS = 350;
+  /* 120ms بعد «نهاية الدور» الحقيقية (UtteranceEnd = صمت ~1s منذ آخر كلمة).
+     speech_final وحده لا يُنهي الدور: قد يكون فاصلاً داخل الجملة. */
+  var STREAM_END_GRACE_MS = 120;
+  var STREAM_END_GRACE_INCOMPLETE_MS = 250;
+  /* كل الصوت يُرسل للخادم بـ16kHz: ثلث الحجم، ونفس دقة Deepgram الداخلية. */
+  var CAPTURE_RATE = 16000;
 
   /* ================= مشغل صوت مدرج بلا فواصل (Web Audio) =================
      كل مقطع يُجدوَل على ساعة الصوت عند نهاية سابقه مباشرة — لا انتظار لحدث
@@ -388,7 +393,12 @@
       } catch (e) {}
       state._capture = null;
     }
+    sttStreamReset(); // إغلاق جلسة Deepgram على الخادم (لا نتركها حتى انتهاء الـTTL)
     state.sttMode = 'browser';
+    state._sttRetries = 0;
+    state._turnAbort = null;
+    state._bargeStreak = 0;
+    state._agentAudioStart = 0;
     state._sttStream = null;
     state.sttStreaming = false;
     state._captureLastVoice = 0;
@@ -519,10 +529,24 @@
       var proc = ctx.createScriptProcessor(4096, 1, 1);
       var sink = ctx.createGain();
       sink.gain.value = 0; // يبقى المعالج حياً بلا إعادة الصوت للسماعة
-      var cap = { src: src, proc: proc, sink: sink, chunks: [], sampleRate: ctx.sampleRate, recording: false, startedAt: 0 };
+      var cap = {
+        src: src, proc: proc, sink: sink, chunks: [],
+        sampleRate: CAPTURE_RATE, srcRate: ctx.sampleRate, recording: false, startedAt: 0,
+        preroll: [], prerollOn: false, prerollMs: 1200, pendingPcm: null,
+      };
       proc.onaudioprocess = function (ev) {
-        if (!cap.recording) return;
-        cap.chunks.push(new Float32Array(ev.inputBuffer.getChannelData(0)));
+        var frame = new Float32Array(ev.inputBuffer.getChannelData(0));
+        if (cap.recording) {
+          cap.chunks.push(frame);
+          if (cap.chunks.length > 1200) cap.chunks.shift();
+        } else if (cap.prerollOn) {
+          // حلقة ما قبل الكلام: آخر ~1.2s جاهزة للحظة المقاطعة
+          cap.preroll.push(frame);
+          var capSamples = Math.round((cap.prerollMs / 1000) * ctx.sampleRate);
+          var total = 0, i;
+          for (i = 0; i < cap.preroll.length; i++) total += cap.preroll[i].length;
+          while (total > capSamples && cap.preroll.length > 1) total -= cap.preroll.shift().length;
+        }
       };
       src.connect(proc); proc.connect(sink); sink.connect(ctx.destination);
       state._capture = cap;
@@ -548,19 +572,51 @@
     cap.recording = false;
     var durationMs = Date.now() - cap.startedAt;
     var chunks = cap.chunks; cap.chunks = []; cap.startedAt = 0;
-    var total = 0, i, j;
+    var total = 0, i;
     for (i = 0; i < chunks.length; i++) total += chunks[i].length;
     if (!total) return null;
-    var pcm = new Int16Array(total);
+    var merged = new Float32Array(total);
     var o = 0;
-    for (i = 0; i < chunks.length; i++) {
+    for (i = 0; i < chunks.length; i++) { merged.set(chunks[i], o); o += chunks[i].length; }
+    return { pcm: downsamplePcm(merged, cap.srcRate || cap.sampleRate), sampleRate: CAPTURE_RATE, durationMs: durationMs };
+  }
+
+  /* ما قبل الكلام: يُجمع أثناء نطق الوكيل، ويُستهلك عند المقاطعة */
+  function capturePrerollStart(ms) {
+    var cap = ensureCapture();
+    if (!cap) return;
+    cap.prerollOn = true;
+    cap.prerollMs = ms || 1400;
+    cap.preroll = [];
+  }
+
+  function capturePrerollStop() {
+    var cap = state._capture;
+    if (!cap) return;
+    cap.prerollOn = false;
+    cap.preroll = [];
+  }
+
+  function captureTakePreroll(ms) {
+    var cap = state._capture;
+    if (!cap || !cap.preroll.length) return null;
+    var want = Math.round(((ms || 700) / 1000) * (cap.srcRate || cap.sampleRate));
+    var chunks = cap.preroll;
+    var total = 0, i;
+    for (i = 0; i < chunks.length; i++) total += chunks[i].length;
+    var take = Math.min(want, total);
+    if (!take) return null;
+    // آخر `take` عينة بالترتيب الزمني
+    var merged = new Float32Array(take);
+    var written = take;
+    for (i = chunks.length - 1; i >= 0 && written > 0; i--) {
       var c = chunks[i];
-      for (j = 0; j < c.length; j++) {
-        var s = Math.max(-1, Math.min(1, c[j]));
-        pcm[o++] = s < 0 ? s * 0x8000 : s * 0x7fff;
-      }
+      var use = Math.min(c.length, written);
+      written -= use;
+      merged.set(c.subarray(c.length - use), written);
     }
-    return { pcm: pcm, sampleRate: cap.sampleRate, durationMs: durationMs };
+    cap.preroll = [];
+    return downsamplePcm(merged, cap.srcRate || cap.sampleRate);
   }
 
   function pcmToBase64(pcm) {
@@ -595,24 +651,59 @@
      إطار صوت كل ~120ms؛ الخادم يعيد الوسيط/النهائي و«نهاية الكلام» بعد
      ~300ms صمت — بدل مؤقّت الصمت 750ms الذي كان يُبنى في المتصفح.
      المفتاح على الخادم فقط. أي فشل ← رجوع تلقائي إلى مسار المقاطع. */
+  /* Float32@معدل الجهاز → Int16@16kHz بمتوسط نافذة (يمنع التعرّج) */
+  function downsamplePcm(samples, srcRate) {
+    var target = CAPTURE_RATE;
+    var rate = srcRate || target;
+    if (rate === target || !samples.length) return floatToPcm16(samples);
+    var ratio = rate / target;
+    var count = Math.max(1, Math.floor(samples.length / ratio));
+    var out = new Int16Array(count);
+    for (var i = 0; i < count; i++) {
+      var from = Math.floor(i * ratio);
+      var to = Math.min(samples.length, Math.max(from + 1, Math.floor((i + 1) * ratio)));
+      var sum = 0;
+      for (var j = from; j < to; j++) sum += samples[j];
+      var v = sum / (to - from);
+      v = Math.max(-1, Math.min(1, v));
+      out[i] = v < 0 ? v * 0x8000 : v * 0x7fff;
+    }
+    return out;
+  }
+
+  function floatToPcm16(samples) {
+    var out = new Int16Array(samples.length);
+    for (var i = 0; i < samples.length; i++) {
+      var s = Math.max(-1, Math.min(1, samples[i]));
+      out[i] = s < 0 ? s * 0x8000 : s * 0x7fff;
+    }
+    return out;
+  }
+
   function flushCapturePcm() {
     var cap = state._capture;
     if (!cap) return null;
     var chunks = cap.chunks;
     cap.chunks = [];
-    var total = 0, i, j;
+    var total = 0, i;
     for (i = 0; i < chunks.length; i++) total += chunks[i].length;
-    if (!total) return null;
-    var pcm = new Int16Array(total);
-    var o = 0;
-    for (i = 0; i < chunks.length; i++) {
-      var c = chunks[i];
-      for (j = 0; j < c.length; j++) {
-        var s = Math.max(-1, Math.min(1, c[j]));
-        pcm[o++] = s < 0 ? s * 0x8000 : s * 0x7fff;
-      }
+    var pcm = null;
+    if (total) {
+      var merged = new Float32Array(total);
+      var o = 0;
+      for (i = 0; i < chunks.length; i++) { merged.set(chunks[i], o); o += chunks[i].length; }
+      pcm = downsamplePcm(merged, cap.srcRate || cap.sampleRate);
     }
-    return pcm;
+    /* صوت ما قبل المقاطعة يُلحق بأول مقطع بعدها — لا تُفقد أول كلمة */
+    if (cap.pendingPcm && cap.pendingPcm.length) {
+      var pre = cap.pendingPcm;
+      cap.pendingPcm = null;
+      var joined = new Int16Array(pre.length + (pcm ? pcm.length : 0));
+      joined.set(pre, 0);
+      if (pcm) joined.set(pcm, pre.length);
+      pcm = joined;
+    }
+    return pcm && pcm.length ? pcm : null;
   }
 
   function sttStreamReset() {
@@ -623,11 +714,16 @@
   }
 
   function sttStreamEnsure() {
-    if (state._sttStream || !state.sttStreaming) return;
+    if (!state.sttStreaming) return;
     var cap = ensureCapture();
     if (!cap) { state.sttStreaming = false; return; }
+    // جلسة مفتوحة من دور سابق → استئناف فوري بلا stt_open جديد
+    if (state._sttStream) {
+      if (!cap.recording) { cap.chunks = []; cap.recording = true; cap.startedAt = Date.now(); }
+      return;
+    }
     cap.chunks = []; cap.recording = true; cap.startedAt = Date.now();
-    api('/api/widget/public', { token: token, action: 'stt_open', sample_rate: cap.sampleRate, language: 'ar-SA' })
+    api('/api/widget/public', { token: token, action: 'stt_open', sample_rate: CAPTURE_RATE, language: 'ar-SA' })
       .then(function (res) {
         if (!res || !res.stream_id) throw new Error((res && res.error) || 'stt_open مرفوض');
         state._sttStream = {
@@ -646,14 +742,26 @@
 
   function finishStream(stream) {
     if (!stream || state._sttStream !== stream) return;
-    state._sttStream = null;
     var durationMs = Date.now() - stream.startedAt;
     var text = String(stream.text || '').trim();
     captureReset();
-    api('/api/widget/public', { token: token, action: 'stt_close', stream_id: stream.id }).catch(function () {});
+    // الجلسة تبقى مفتوحة للدور التالي: إغلاقها وإعادة فتحها كان يكلّف
+    // 100–300ms قبل أول نص في كل دورة. الخادم يرسل KeepAlive فلا يغلقها الصمت.
+    stream.text = ''; stream.partial = ''; stream.heard = false;
+    stream.endedAt = 0; stream.lastHeardAt = 0; stream.startedAt = Date.now();
     if (!text || text.length < 2 || durationMs < 250) { startListening(); return; }
     if (isEchoText(text)) { startListening(); return; }
     turn(text, { speechDurationMs: durationMs, energy: micEnergy() });
+  }
+
+  /* هل يبدو النص الناقص محتاجاً مهلة أطول؟ (نفس قاعدة الخادم) */
+  var INCOMPLETE_TAILS = ['و', 'او', 'ثم', 'بس', 'يعني', 'ابي', 'ابغى', 'ابغي', 'بغيت', 'ودي', 'كنت', 'عن', 'في', 'من', 'على', 'ان', 'لكن', 'حتى', 'الا', 'يا', 'هو', 'هي', 'مع'];
+  function streamGraceMs(stream) {
+    var tail = String((stream && stream.partial) || '')
+      .replace(/[\u0610-\u061A\u064B-\u065F\u0670\u06D6-\u06ED]/g, '')
+      .replace(/[^\p{L}\p{N}\s]/gu, ' ').replace(/\s+/g, ' ').trim();
+    var last = tail ? tail.split(' ').pop() : '';
+    return INCOMPLETE_TAILS.indexOf(last) >= 0 ? STREAM_END_GRACE_INCOMPLETE_MS : STREAM_END_GRACE_MS;
   }
 
   function sttStreamTick() {
@@ -666,35 +774,38 @@
       stream.startedAt = Date.now();
       return;
     }
-    // نهاية كلام أعلنها المزود وانقضت مهلة السماح بلا نص جديد → أرسل الجملة
-    if (stream.endedAt && Date.now() - stream.endedAt > STREAM_END_GRACE_MS) { finishStream(stream); return; }
+    var now = Date.now();
+    // نهاية كلام أعلنها المزود + مهلة متكيّفة → أرسل الجملة (والجلسة تبقى)
+    if (stream.endedAt && now - stream.endedAt > streamGraceMs(stream)) { finishStream(stream); return; }
     if (stream.inFlight) return;
-    var pcm = flushCapturePcm();
     // صمت طويل بعد كلام وبلا إشارة نهاية من المزود → أنهِ الكلام (شبكة/تقطيع)
-    if (stream.heard && Date.now() - stream.lastHeardAt > 1400) {
-      stream.text = stream.text || '';
-      if (pcm && pcm.length) {
-        stream.inFlight = true;
-        api('/api/widget/public', { token: token, action: 'stt_chunk', stream_id: stream.id, audio_base64: pcmToBase64(pcm) })
-          .catch(function () {}).then(function () { stream.inFlight = false; finishStream(stream); });
-        return;
-      }
-      finishStream(stream);
-      return;
-    }
+    if (stream.heard && now - (stream.lastHeardAt || 0) > 1400) { finishStream(stream); return; }
+    var pcm = flushCapturePcm();
+    var awaitingFinal = (stream.heard && now - (stream.lastHeardAt || 0) < 900) || (stream.endedAt && now - stream.endedAt < 900);
+    // بلا صوت ولا انتظار لنص نهائي → لا طلب شبكة إطلاقاً (كان ~8 طلبات/ثانية في الصمت)
+    if (!pcm && !awaitingFinal) return;
+    if (!pcm && now - (stream.lastPollAt || 0) < 120) return;
     var body = { token: token, action: 'stt_chunk', stream_id: stream.id };
     if (pcm && pcm.length) body.audio_base64 = pcmToBase64(pcm);
     stream.inFlight = true;
+    stream.lastPollAt = now;
     api('/api/widget/public', body).then(function (res) {
       stream.inFlight = false;
-      if (!res || res.error || res.expired) {
-        console.warn('[sawti] stt متدفق:', (res && res.error) || 'انتهت الجلسة');
+      if (!res || res.error || res.expired || res.closed) {
         state._sttStream = null;
-        state.sttStreaming = false;
         captureReset();
-        startListening();
+        // إعادة فتح واحدة قبل التحويل للمسار الاحتياطي — جلسة منتهية ليست فشلاً دائماً
+        state._sttRetries = (state._sttRetries || 0) + 1;
+        if (state._sttRetries <= 2) {
+          setTimeout(function () { if (state.callId && !state.ended && !state.muted) startListening(); }, 250);
+        } else {
+          console.warn('[sawti] تحويل STT للمسار الاحتياطي بعد فشل الجلسة');
+          state.sttStreaming = false;
+          startListening();
+        }
         return;
       }
+      state._sttRetries = 0;
       if (res.finals && res.finals.length) {
         stream.text = ((stream.text ? stream.text + ' ' : '') + res.finals.join(' ')).replace(/\s+/g, ' ').trim();
         stream.heard = true;
@@ -702,6 +813,7 @@
         stream.endedAt = 0; // كلام جديد بعد نهاية مزعومة → نفس الجملة تكمل
       }
       if (res.partial) {
+        stream.partial = String(res.partial);
         stream.heard = true;
         stream.lastHeardAt = Date.now();
         stream.endedAt = 0;
@@ -716,7 +828,7 @@
   // VAD للتعرّف السحابي — يرسل عند نهاية الكلام فقط (بلا صوت للوكيل)
   setInterval(function () {
     if (state.sttMode !== 'server' || !state.callId || state.muted || state.ended) return;
-    if (state.sttStreaming) { if (!state.busy) sttStreamTick(); return; }
+    if (state.sttStreaming) { if (!state.busy && !echoGuardActive()) sttStreamTick(); return; }
     if (state.busy) return;
     if (echoGuardActive()) { captureReset(); return; }
     var cap = state._capture;
@@ -750,6 +862,39 @@
     }
   }, 120);
 
+  /* ============ مقاطعة صوتية حقيقية (Barge-in) ============
+     طاقة متصاعدة ≥3 إطارات بعد 380ms من بدء صوت الوكيل = المتصل يتكلم.
+     نُسكت الصوت، نُلغي دورة الخادم، ونُرسل آخر 700ms من صوته مع أول مقطع —
+     فلا تُبتر أول كلمة. نفس سلوك لوحة المكالمة وشاشة الاختبار. */
+  setInterval(function () {
+    if (!state.callId || !state.agentSpeaking || state.muted || state.ended) return;
+    if (Date.now() - (state._agentAudioStart || 0) < 380) return;
+    var e = micEnergy();
+    // فوق أرضية الضجيج المتعلمة أيضاً — لا مقاطعة من مروحة/شارع
+    var threshold = Math.max(0.22, (state._noiseFloor || 0.08) * 2.2);
+    if (e > threshold) state._bargeStreak = (state._bargeStreak || 0) + 1;
+    else state._bargeStreak = 0;
+    if (state._bargeStreak < 3) return;
+    state._bargeStreak = 0;
+    bargeIn();
+  }, 60);
+
+  function bargeIn() {
+    if (!state.agentSpeaking) return;
+    var prime = captureTakePreroll(700);
+    if (state._turnAbort) { try { state._turnAbort.abort(); } catch (e) {} state._turnAbort = null; }
+    player.stop();
+    state.agentSpeaking = false;
+    state.busy = false;
+    state._agentAudioStart = 0;
+    state.lastAgentSpeechEnd = 0;
+    state._bargeStreak = 0;
+    var cap = state._capture;
+    if (cap && prime && prime.length) cap.pendingPcm = prime;
+    setPhase('listening', strings.listening);
+    startListening();
+  }
+
   /* مراقب الاستماع: إذا انطفأ التعرف بلا سبب أثناء مكالمة نشطة، أعده خلال 1.5s
      — هذا يصلح «لا يستمع أحياناً» بعد فشل onend أو نطق طويل */
   setInterval(function () {
@@ -764,7 +909,8 @@
   function stopListening() {
     if (state.recognition) { try { state.recognition.stop(); } catch (e) {} }
     state.recognitionActive = false;
-    if (state.sttMode === 'server') { captureReset(); sttStreamReset(); }
+    // الجلسة لا تُغلق هنا: نوقف الإرسال فقط ونستأنف فور انتهاء نطق الوكيل
+    if (state.sttMode === 'server') { captureReset(); }
   }
 
   /* ================= دورة المحادثة ================= */
@@ -790,6 +936,7 @@
     // (5) رد واحد فقط: أثناء نطق الوكيل، الكلام الوارد = طلب مقاطعة يُحقَّق في المحرك
     if (state.busy && !state.agentSpeaking) return;
     state.busy = true;
+    state._turnAbort = (typeof AbortController !== 'undefined') ? new AbortController() : null;
     var interrupted = Boolean(state.agentSpeaking);
     // دور متصل جديد: لم يعد نص الرد السابق مرجعاً للصدى
     if (!interrupted) state.lastAgentText = '';
@@ -811,6 +958,8 @@
       .catch(function (err) {
         el.typing.classList.remove('on');
         state.busy = false;
+        // مقاطعة متعمدة (لا خطأ شبكة): لا نعيد الإرسال ولا نُظهر رسالة
+        if (err && (err.name === 'AbortError' || err.code === 20)) return;
         // إعادة اتصال: محاولتان ثم رسالة
         state.reconnectAttempts++;
         if (state.reconnectAttempts <= 2) {
@@ -842,6 +991,7 @@
     };
     return fetch(BASE + '/api/widget/public', {
       method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload),
+      signal: state._turnAbort ? state._turnAbort.signal : undefined,
     }).then(function (res) {
       // خادم لا يعرف البث (نشر قديم/خطأ طلب) → الدورة الدفعية الاحتياطية
       if (res.status === 400 || res.status === 404 || res.status === 405 || !res.body) return batchTurn(text, o);
@@ -862,7 +1012,9 @@
           // أقف الميكروفون قبل جدولة الصوت — لا لحظة استماع واحدة لصوت الوكيل
           state.agentSpeaking = true;
           state.lastAgentSpeechEnd = 0;
+          state._agentAudioStart = Date.now();
           stopListening();
+          capturePrerollStart(1400);
           if (ev.text) {
             state.lastAgentText = (state.lastAgentText ? state.lastAgentText + ' ' : '') + ev.text;
             if (!live) {
@@ -900,6 +1052,7 @@
       }
 
       return pump().then(function () {
+        state._turnAbort = null;
         el.typing.classList.remove('on');
         if (errored) showError(String(errored).slice(0, 140));
         return player.waitIdle(); // لا نفتح الميكروفون قبل انتهاء آخر مقطع فعلياً
@@ -953,10 +1106,13 @@
     state.agentSpeaking = false;
     state.lastAgentSpeechEnd = Date.now();
     state.busy = false;
+    state._agentAudioStart = 0;
+    state._bargeStreak = 0;
+    capturePrerollStop();
     if (!state.callId || state.ended) return;
     setPhase('listening', strings.listening);
-    // startListening يحجب نفسه عبر echoGuardActive حتى ينقضي ECHO_GUARD_MS
-    setTimeout(function () { if (!state.agentSpeaking && !state.busy) startListening(); }, 320);
+    // 120ms فقط (كانت 320): نافذة الصدى صارت 350ms وتُحسب من نهاية الصوت
+    setTimeout(function () { if (!state.agentSpeaking && !state.busy) startListening(); }, 120);
   }
 
   /* ================= TTS (المزود + fallback للمتصفح) ================= */
@@ -1059,9 +1215,13 @@
         state.busy = false;
         startTimer();
         setPhase('connected', strings.connected);
+        // فتح جلسة Deepgram بينما يُسلّم الوكيل الترحيب: أول كلمة لا تدفع ثمن الاتصال
+        if (state.sttStreaming) sttStreamEnsure();
         // ترحيب واحد فقط — الميكروفون مقفل حتى ينتهي صوته ونافذة الصدى
         var greeting = res.greeting || strings.welcome;
         state.agentSpeaking = true;
+        state._agentAudioStart = Date.now();
+        capturePrerollStart(1400);
         state.lastAgentText = greeting;
         msg('agent', greeting);
         stopListening();

@@ -387,7 +387,12 @@ describe('Deepgram STT البثي', () => {
     assert.match(FakeWebSocket.last.url, /interim_results=true/);
     // التوكن يُرسل كبروتوكول (وليس في الرابط) — المفتاح لا يظهر في URL
     assert.deepEqual(FakeWebSocket.last.protocols, ['token', 'k']);
-    assert.ok(!FakeWebSocket.last.url.includes('k'));
+    // لا قيمة في الرابط تساوي المفتاح (keyterms المشروعة ليست سراً)
+    assert.ok(!/(^|[?&=])k($|&)/.test(FakeWebSocket.last.url));
+
+    // الأرقام في العدّاد: المصطلحات السعودية رُفعت أولويتها وendpointing أقصر
+    assert.match(FakeWebSocket.last.url, /keyterm=/);
+    assert.match(FakeWebSocket.last.url, /endpointing=300/);
 
     FakeWebSocket.last._message({ type: 'SpeechStarted', channel: [] });
     FakeWebSocket.last._message({ type: 'Results', is_final: false, channel: { alternatives: [{ transcript: 'أبي أحجز', confidence: 0.8 }] } });
@@ -400,6 +405,17 @@ describe('Deepgram STT البثي', () => {
     }
     assert.deepEqual(seen, ['open', 'speech_started', 'partial', 'final', 'utterance_end']);
     assert.equal(stt.metrics().first_interim_ms != null, true);
+  });
+
+  test('KeepAlive يبقي جلسة Deepgram مفتوحة أثناء نطق الوكيل', async () => {
+    const stt = new DeepgramStreamingSTT({ apiKey: 'k', WebSocketImpl: FakeWebSocket });
+    const opened = stt.open();
+    FakeWebSocket.last._open();
+    await opened;
+    FakeWebSocket.last.sent = [];
+    assert.equal(stt.keepAlive(), true);
+    assert.deepEqual(JSON.parse(FakeWebSocket.last.sent[0]), { type: 'KeepAlive' });
+    stt.close('test');
   });
 
   test('إعادة الاتصال عند الإغلاق غير المتعمد + عدّاد', async () => {
