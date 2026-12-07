@@ -5,18 +5,19 @@ import {
   Activity, Bot, Check, CircleSlash, Coins, Ear, Hand, Mic, MicOff, PhoneCall,
   PhoneForwarded, Play, Radio, Send, Square, Volume2, VolumeX, X,
 } from 'lucide-react';
-import { api } from '../../lib/api';
+import { api, authHeaders } from '../../lib/api';
 import { useToast } from '../../contexts/ToastContext';
 import { useCallDetail, useTransferDestinations } from '../../hooks/queries';
 import { Badge, Button, Card, Modal, Switch } from '../ui';
 import { EngineModePill, Waveform } from '../bits';
-import { speakArabic, speechSupported, stopSpeaking } from '../../lib/speech';
 import { LiveStt } from '../../lib/liveStt';
+import { AudioScheduler } from '../../lib/audioScheduler';
+import { streamTurn } from '../../lib/turnStream';
 import { voiceLabel } from '../../lib/voices';
 import { fmtCost, fmtDuration, fmtNum } from '../../lib/format';
 import { cn, shortId } from '../../lib/utils';
 import type {
-  EngineEndResult, EngineSessionResult, EngineTurnResult, Agent,
+  EngineEndResult, EngineSessionResult, Agent,
 } from '../../types';
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
@@ -59,12 +60,16 @@ export default function TestConsole({ agent, organizationId }: { agent: Agent; o
   const [transferring, setTransferring] = useState(false);
   const [listening, setListening] = useState(false);
   const [elapsed, setElapsed] = useState(0);
-  const [providerStatus, setProviderStatus] = useState<EngineTurnResult['provider_status'] | null>(null);
 
   const cancelRef = useRef(false);
-  const activeAudioRef = useRef<HTMLAudioElement | null>(null);
-  const [browserFallbackNoted, setBrowserFallbackNoted] = useState(false);
-  const [ttsMode, setTtsMode] = useState<'provider' | 'browser' | null>(null);
+  const [ttsMode, setTtsMode] = useState<'provider' | null>(null);
+  /* مشغّل صوت واحد لكل الشاشة — نفس جدولة ساعة المكالمة (بلا فواصل ولا تداخل) */
+  const playerRef = useRef<AudioScheduler | null>(null);
+  const turnAbortRef = useRef<AbortController | null>(null);
+  const rtSessionRef = useRef<string | null>(null);
+  /** جملة وصلت أثناء دورة جارية — تُرسل فور انتهائها بدل إسقاطها */
+  const pendingRef = useRef<string | null>(null);
+  const player = () => (playerRef.current ??= new AudioScheduler());
   const scrollRef = useRef<HTMLDivElement>(null);
   const liveSttRef = useRef<LiveStt | null>(null);
   const micStreamRef = useRef<MediaStream | null>(null);
@@ -96,7 +101,12 @@ export default function TestConsole({ agent, organizationId }: { agent: Agent; o
       ]);
       queryClient.invalidateQueries({ queryKey: ['calls'] });
       queryClient.invalidateQueries({ queryKey: ['dashboard'] });
-      speakQueue('greet', result.chunks);
+      cancelRef.current = false;
+      setSpeakingMsgId('greet');
+      void playParts(result.chunks?.length ? result.chunks : [result.greeting]).finally(() => {
+        setMessages((prev) => prev.map((m) => (m.id === 'greet' ? { ...m, playedChunks: m.chunks?.length || 0 } : m)));
+        setSpeakingMsgId((cur) => (cur === 'greet' ? null : cur));
+      });
     } catch (err) {
       setError(err instanceof Error ? err.message : 'تعذر بدء الجلسة');
     } finally {
@@ -107,7 +117,12 @@ export default function TestConsole({ agent, organizationId }: { agent: Agent; o
 
   useEffect(() => {
     startSession();
-    return () => { stopSpeaking(); if (activeAudioRef.current) { activeAudioRef.current.pause(); activeAudioRef.current = null; } cancelRef.current = true; };
+    return () => {
+      turnAbortRef.current?.abort('unmount');
+      playerRef.current?.dispose();
+      playerRef.current = null;
+      cancelRef.current = true;
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [startSession]);
 
@@ -124,115 +139,132 @@ export default function TestConsole({ agent, organizationId }: { agent: Agent; o
     scrollRef.current?.scrollTo({ top: scrollRef.current.scrollHeight, behavior: 'smooth' });
   }, [messages, speakingMsgId]);
 
-  /* ---------------------------- تشغيل الصوت بالجمل --------------------------- */
-  const speakChunkAsync = (text: string) =>
-    new Promise<void>((resolve) => {
-      if (!autoplay) {
-        setTimeout(resolve, Math.max(700, text.length * 55));
-        return;
-      }
-      // 1) التوليد من مزود الصوت المُعدّ فعلياً — بصوت الوكيل المختار (المفتاح يبقى في الخادم)
-      api<{ audio_base64: string; format: string; voice: string; provider: string }>('/api/voices', {
-        method: 'POST',
-        body: { organization_id: organizationId, text, voice_id: agent.voice_id },
-      })
-        .then((result) => {
-          setTtsMode('provider');
-          const audio = new Audio(`data:audio/${result.format === 'wav' ? 'wav' : 'mpeg'};base64,${result.audio_base64}`);
-          activeAudioRef.current = audio;
-          audio.onended = () => { activeAudioRef.current = null; resolve(); };
-          audio.onerror = () => { activeAudioRef.current = null; resolve(); };
-          audio.play().catch(() => { activeAudioRef.current = null; resolve(); });
-        })
-        .catch((err) => {
-          // 2) المزود غير مهيّأ/فشل → توضيح واحد واضح ثم معاينة المتصفح كاحتياط
-          setTtsMode('browser');
-          if (!browserFallbackNoted) {
-            setBrowserFallbackNoted(true);
-            push(err instanceof Error ? `الصوت من المتصفح مؤقتاً — ${err.message}` : 'تعذر توليد الصوت من المزود — الصوت من المتصفح مؤقتاً', 'error');
-          }
-          if (!speechSupported) { setTimeout(resolve, Math.max(700, text.length * 55)); return; }
-          speakArabic(text, { voiceId: agent.voice_id, onEnd: resolve });
-        });
-    });
+  /* ---------------------------- تشغيل الصوت --------------------------- */
+  const waitPlayerIdle = (p: AudioScheduler) => new Promise<void>((resolve) => {
+    const tick = () => { if (p.busy) setTimeout(tick, 120); else resolve(); };
+    tick();
+  });
 
-  const speakQueue = async (msgId: string, chunks: string[]) => {
-    cancelRef.current = false;
-    setSpeakingMsgId(msgId);
-    for (let i = 0; i < chunks.length; i++) {
-      if (cancelRef.current) {
-        setMessages((prev) => prev.map((m) => (m.id === msgId ? { ...m, cancelledAt: i } : m)));
-        break;
-      }
-      setActiveChunk({ msgId, index: i });
-      await speakChunkAsync(chunks[i]);
-      setMessages((prev) => prev.map((m) => (m.id === msgId ? { ...m, playedChunks: Math.max(m.playedChunks || 0, i + 1) } : m)));
+  /** نص جاهز (ترحيب/إعادة تشغيل) → صوت الوكيل السعودي من مزود المنصة. */
+  const playTextAsync = (text: string) => new Promise<void>((resolve) => {
+    if (!text.trim()) { resolve(); return; }
+    if (!autoplay) { setTimeout(resolve, Math.max(700, text.length * 55)); return; }
+    api<{ audio_base64: string; format: string; sample_rate?: number }>('/api/voices', {
+      method: 'POST',
+      body: { organization_id: organizationId, text, voice_id: agent.voice_id },
+    })
+      .then(async (result) => {
+        setTtsMode('provider');
+        const p = player();
+        const ok = result.format === 'pcm16'
+          ? p.pushPcm16(result.audio_base64, Number(result.sample_rate) || 24000)
+          : await p.pushEncoded(result.audio_base64, result.format);
+        if (!ok) { resolve(); return; }
+        await waitPlayerIdle(p);
+        resolve();
+      })
+      .catch((err) => {
+        push(err instanceof Error ? `تعذر توليد صوت الوكيل — ${err.message}` : 'تعذر توليد صوت الوكيل من المزود', 'error');
+        resolve();
+      });
+  });
+
+  const playParts = async (parts: string[]) => {
+    for (const part of parts) {
+      if (cancelRef.current) return;
+      setActiveChunk(null);
+      await playTextAsync(part);
     }
-    setActiveChunk(null);
-    setSpeakingMsgId(null);
   };
 
   /* --------------------------------- المقاطعة ------------------------------- */
-  const stopCurrentAudio = () => {
-    if (activeAudioRef.current) {
-      activeAudioRef.current.pause();
-      activeAudioRef.current = null;
-    }
-    stopSpeaking();
-  };
-
+  /** مقاطعة واحدة: تُغلق بث الدورة على الخادم وتُسكت كل صوت مجدول. */
   const interrupt = () => {
-    if (!speakingMsgId) return;
     cancelRef.current = true;
-    stopCurrentAudio();
+    turnAbortRef.current?.abort('barge-in');
+    turnAbortRef.current = null;
+    player().stopAll();
+    if (speakingMsgId) {
+      setMessages((prev) => prev.map((m) => (m.id === speakingMsgId && m.cancelledAt == null
+        ? { ...m, cancelledAt: m.playedChunks || 0 } : m)));
+    }
     setSpeakingMsgId(null);
     setActiveChunk(null);
     setInterruptedNext(true);
-    push('تم إيقاف تشغيل الرد وإلغاء الجمل المتبقية — المحرك جاهز لكلام المتصل', 'info');
+    push('أوقفت الرد الجاري (البث والصوت) — الدورة القادمة تُرسل كمقاطعة', 'info');
   };
 
   /* ---------------------------------- إرسال -------------------------------- */
   const send = async (text: string, source: 'text' | 'deepgram' = 'text') => {
     const utterance = text.trim();
-    if (!utterance || !session || busy) return;
+    if (!utterance || !session) return;
+    if (busy) { pendingRef.current = utterance; return; }
     const wasInterrupted = interruptedNext || Boolean(speakingMsgId);
-    if (speakingMsgId) {
-      cancelRef.current = true;
-      stopCurrentAudio();
-      setMessages((prev) => prev.map((m) => (m.id === speakingMsgId && m.cancelledAt == null ? { ...m, cancelledAt: m.playedChunks || 0 } : m)));
-      setSpeakingMsgId(null);
-      setActiveChunk(null);
-    }
+    if (speakingMsgId) interrupt();
+
     setInterruptedNext(false);
     setInput('');
     setBusy(true);
     setMessages((prev) => [...prev, { id: `c-${Date.now()}`, speaker: 'caller', text: utterance }]);
+
+    const msgId = `a-${Date.now()}`;
+    const abort = new AbortController();
+    turnAbortRef.current = abort;
+    cancelRef.current = false;
+    let reply = '';
     try {
-      const result = await api<EngineTurnResult & { provider_status?: EngineTurnResult['provider_status'] }>('/api/engine/turn', {
-        method: 'POST',
-        orgId: organizationId,
-        body: { call_id: session.call_id, utterance, interrupted: wasInterrupted, stt_source: source },
-      });
-      const msgId = `a-${Date.now()}`;
-      setMessages((prev) => [
-        ...prev,
-        {
-          id: msgId,
-          speaker: 'agent',
-          text: result.reply,
-          chunks: result.chunks,
-          playedChunks: 0,
-          generation: result.generation_id,
-          intent: result.intent,
+      // نفس مسار المكالمة والودجت: رد متدفق + صوت PCM16 يُسمع بعد أول جملة
+      await streamTurn({
+        url: '/api/engine/stream',
+        headers: await authHeaders(),
+        signal: abort.signal,
+        body: {
+          organization_id: organizationId,
+          call_id: session.call_id,
+          realtime_session_id: rtSessionRef.current,
+          utterance,
+          interrupt: wasInterrupted,
+          channel: 'browser',
+          voice_id: agent.voice_id,
+          audio_format: 'pcm16',
+          stt_source: source,
         },
-      ]);
-      setProviderStatus(result.provider_status || null);
+      }, {
+        onSession: (id) => { if (id) rtSessionRef.current = id; },
+        onAudio: (audio) => {
+          reply = `${reply} ${audio.text}`.trim();
+          const text = reply;
+          setMessages((prev) => (
+            prev.some((m) => m.id === msgId)
+              ? prev.map((m) => (m.id === msgId ? { ...m, text } : m))
+              : [...prev, { id: msgId, speaker: 'agent', text, chunks: [], playedChunks: 0 }]
+          ));
+          setSpeakingMsgId((cur) => cur ?? msgId);
+          if (!autoplay || !audio.audioBase64) return;
+          const p = player();
+          if (audio.format === 'pcm16') p.pushPcm16(audio.audioBase64, Number(audio.sampleRate) || 24000);
+          else void p.pushEncoded(audio.audioBase64, audio.format);
+        },
+        onDone: (text) => {
+          if (!text) return;
+          setMessages((prev) => prev.map((m) => (m.id === msgId ? { ...m, text } : m)));
+        },
+        onInterrupted: () => { player().stopAll(); },
+      });
       queryClient.invalidateQueries({ queryKey: ['call-detail'] });
-      speakQueue(msgId, result.chunks);
+      if (autoplay) await waitPlayerIdle(player());
     } catch (err) {
-      push(err instanceof Error ? err.message : 'تعذر معالجة الدورة', 'error');
+      if ((err as Error)?.name !== 'AbortError') {
+        push(err instanceof Error ? err.message : 'تعذر معالجة الدورة', 'error');
+      }
     } finally {
+      if (turnAbortRef.current === abort) turnAbortRef.current = null;
+      setSpeakingMsgId((cur) => (cur === msgId ? null : cur));
+      setActiveChunk(null);
       setBusy(false);
+      const queued = pendingRef.current;
+      pendingRef.current = null;
+      if (queued) void sendRef.current(queued, 'deepgram');
     }
   };
 
@@ -322,7 +354,7 @@ export default function TestConsole({ agent, organizationId }: { agent: Agent; o
     setTransferring(true);
     try {
       cancelRef.current = true;
-      stopSpeaking();
+      player().stopAll();
       const result = await api<{ connected: boolean; destination: { label: string; number: string }; mode: string; message?: string }>('/api/engine/transfer', {
         method: 'POST',
         orgId: organizationId,
@@ -348,7 +380,7 @@ export default function TestConsole({ agent, organizationId }: { agent: Agent; o
   const endCall = async (outcome: 'resolved' | 'abandoned' | 'failed') => {
     if (!session) return;
     cancelRef.current = true;
-    stopSpeaking();
+    player().stopAll();
     setBusy(true);
     try {
       const summary = await api<EngineEndResult>('/api/engine/end', {
@@ -370,8 +402,12 @@ export default function TestConsole({ agent, organizationId }: { agent: Agent; o
   };
 
   const replay = (message: ChatMessage) => {
-    if (message.chunks?.length) speakQueue(message.id, message.chunks);
-    else speakArabic(message.text, { voiceId: agent.voice_id });
+    cancelRef.current = false;
+    setSpeakingMsgId(message.id);
+    void playParts(message.chunks?.length ? message.chunks : [message.text]).finally(() => {
+      setMessages((prev) => prev.map((m) => (m.id === message.id ? { ...m, playedChunks: m.chunks?.length || 0 } : m)));
+      setSpeakingMsgId((cur) => (cur === message.id ? null : cur));
+    });
   };
 
   const usageTotals = (detail.data?.usage || []).reduce(
@@ -428,28 +464,6 @@ export default function TestConsole({ agent, organizationId }: { agent: Agent; o
         </div>
       </Card>
 
-      {providerStatus && (
-        <Card className="flex flex-wrap items-center gap-3 px-4 py-3">
-          <div className="flex items-center gap-2 text-[12.5px] font-semibold text-text-main">
-            <Radio className="h-4 w-4 text-brand-400" /> حالة المزودين في هذه الدورة
-          </div>
-          {(['llm', 'stt', 'tts'] as const).map((key) => {
-            const conf = providerStatus[key];
-            const live = key === 'llm' ? conf.live !== false && !conf.error : !/محاكاة|معاينة/.test(conf.note || '');
-            return (
-              <div key={key} className={cn('flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-[11px]', live ? 'border-brand-500/30 bg-brand-500/10 text-brand-200' : 'border-amber-500/30 bg-amber-500/10 text-amber-200')} title={conf.note || ''}>
-                <span className={cn('h-1.5 w-1.5 rounded-full', live ? 'bg-brand-400' : 'bg-amber-400')} />
-                <span className="font-mono uppercase">{key}</span>
-                <span className="text-text-muted">{live ? 'متصل فعلياً' : 'محلي'}</span>
-              </div>
-            );
-          })}
-          {providerStatus.llm.error && (
-            <p className="w-full text-[11px] leading-5 text-amber-300">⚠ {providerStatus.llm.note}</p>
-          )}
-        </Card>
-      )}
-
       <div className="grid gap-4 lg:grid-cols-[1fr_340px]">
         {/* Chat */}
         <Card className="flex min-h-[560px] flex-col">
@@ -465,7 +479,7 @@ export default function TestConsole({ agent, organizationId }: { agent: Agent; o
                 <Switch checked={autoplay} onChange={setAutoplay} label="تشغيل الصوت" />
                 {autoplay && (
                   <span className={cn('rounded-full border px-2 py-0.5 text-[10px]', ttsMode === 'provider' ? 'border-brand-500/30 bg-brand-500/10 text-brand-300' : 'border-amber-500/30 bg-amber-500/10 text-amber-300')}>
-                    {ttsMode === 'provider' ? `صوت الوكيل من المزود المُعدّ (${voiceLabel(agent.voice_id)})` : ttsMode === 'browser' ? 'صوت المتصفح مؤقتاً' : 'جارٍ التوليد من المزود…'}
+                    {ttsMode === 'provider' ? `صوت الوكيل السعودي (${voiceLabel(agent.voice_id)})` : 'جارٍ التوليد من المزود…'}
                   </span>
                 )}
               </label>
@@ -560,7 +574,7 @@ export default function TestConsole({ agent, organizationId }: { agent: Agent; o
               </Button>
             </div>
             <p className="mt-2 text-[10.5px] leading-4 text-text-secondary">
-              كل دورة تمر عبر المحرك فعلياً: VAD → STT (Groq Whisper Large V3 Turbo) → نية وكيانات → LLM → تقسيم جمل ≤200 حرف → TTS من المزود المُعدّ بصوت الوكيل «{voiceLabel(agent.voice_id)}» —
+              كل دورة تمر عبر المحرك فعلياً: VAD → بثّ Deepgram (الاحتياطي Groq Whisper) → نية وكيانات → LLM → بث الرد جملة بجملة → TTS من مزود الوكيل «{voiceLabel(agent.voice_id)}» —
               وتُسجّل الأحداث والتفريغ والاستهلاك في قاعدة بياناتك.
             </p>
           </div>
@@ -623,7 +637,7 @@ export default function TestConsole({ agent, organizationId }: { agent: Agent; o
               {[
                 'قناة Asterisk/ARI → External Media (slin16)',
                 'VAD (Silero) + مهلة صمت 700ms',
-                'STT: Groq Whisper Large V3 Turbo',
+                'STT: بثّ Deepgram (احتياطي Groq Whisper)',
                 'Conversation Manager + معرفة الشركة',
                 'LLM: Groq (llama-3.3-70b)',
                 'Response Chunker ≤ 200 حرف/جملة',
