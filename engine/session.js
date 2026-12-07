@@ -68,13 +68,41 @@ export class CallSession {
     if (!call) throw new Error('المكالمة غير موجودة في هذه الشركة');
     if (call.status !== 'active') throw new Error('الجلسة منتهية بالفعل');
 
-    const { data: agent } = await supabase.from('agents').select('*').eq('id', call.agent_id).maybeSingle();
-    const { data: organization } = await supabase.from('organizations').select('*').eq('id', organizationId).maybeSingle();
-    const [orgSettings, ttsConf, sttConf, llmConf] = await Promise.all([
+    // كل ما يلزم الجلسة مستقل عن بعضه: نجزمه في جولة واحدة متوازية بدل ست
+    // رحلات متتالية إلى قاعدة البيانات (كانت تضيف زمناً قبل أول صوت).
+    const bookingLookup = (async () => {
+      try {
+        const { data: bs, error: bsErr } = await supabase
+          .from('extension_settings')
+          .select('*')
+          .eq('organization_id', organizationId)
+          .eq('extension_code', 'booking')
+          .maybeSingle();
+        if (bsErr) console.error('[session] booking settings query failed:', bsErr.message);
+        return bs && bs.status !== 'disabled' ? bs : null;
+      } catch (e) {
+        console.error('[session] booking settings exception:', e.message);
+        return null;
+      }
+    })();
+    const [
+      { data: agent },
+      { data: organization },
+      orgSettings,
+      ttsConf,
+      sttConf,
+      llmConf,
+      knowledge,
+      bookingSettings,
+    ] = await Promise.all([
+      supabase.from('agents').select('*').eq('id', call.agent_id).maybeSingle(),
+      supabase.from('organizations').select('*').eq('id', organizationId).maybeSingle(),
       supabase.from('provider_settings').select('*').eq('organization_id', organizationId).eq('is_active', true),
       getEngineProviderSettings('tts'),
       getEngineProviderSettings('stt'),
       getEngineProviderSettings('llm'),
+      loadKnowledge(organizationId, call.agent_id),
+      bookingLookup,
     ]);
     const providerSettings = (orgSettings.data || []).map((row) => {
       if (row.category === 'tts') return { ...row, model: ttsConf.model || row.model, api_key: ttsConf.api_key };
@@ -82,31 +110,15 @@ export class CallSession {
       if (row.category === 'llm') return { ...row, model: llmConf.model || row.model, api_key: llmConf.api_key };
       return row;
     });
-    const knowledge = await loadKnowledge(organizationId, call.agent_id);
-    // إعدادات الإضافات المفعّلة (لأداة الحجز أثناء المكالمة)
-    // إعدادات الحجز — استعلام مرن مع تسجيل الخطأ (لن نُدّعي وجود config إن لم يُحمَّل)
-    let bookingSettings = null;
-    try {
-      const { data: bs, error: bsErr } = await supabase
-        .from('extension_settings')
-        .select('*')
-        .eq('organization_id', organizationId)
-        .eq('extension_code', 'booking')
-        .maybeSingle();
-      if (bsErr) console.error('[session] booking settings query failed:', bsErr.message);
-      bookingSettings = bs && bs.status !== 'disabled' ? bs : null;
-    } catch (e) {
-      console.error('[session] booking settings exception:', e.message);
-    }
     const providerSettingsAll = bookingSettings ? [...providerSettings, bookingSettings] : providerSettings;
-    // تشخيص: سجّل حالة تحميل إعدادات الحجز في أحداث المكالمة
+    // تشخيص: سجّل حالة تحميل إعدادات الحجز في أحداث المكالمة — بلا حجب للتحميل
     if (call && call.id) {
-      await supabase.from('call_events').insert({
+      supabase.from('call_events').insert({
         call_id: call.id,
         organization_id: organizationId,
         event_type: 'extension.booking_config_loaded',
         payload: { found: Boolean(bookingSettings), status: bookingSettings?.status || null, agent_match: bookingSettings?.agent_id === (agent?.id || null) },
-      });
+      }).then(({ error }) => { if (error) console.error('[session] booking config event:', error.message); });
     }
     return new CallSession({ call, agent: agent || {}, organization, knowledge, providerSettings: providerSettingsAll });
   }
@@ -139,8 +151,12 @@ export class CallSession {
     }).select().single();
     if (error) console.error('[engine:transcript]', error.message);
     if (speaker === 'caller') this.turnCount += 1;
-    // احتفظ بمعرّف صف الوكيل الأخير — لاقتطاعه عند المقاطعة إلى ما نُطق فعلاً
-    if (speaker === 'agent' && data && data.id) this.lastAgentTranscriptId = data.id;
+    // احتفظ بمعرّف ومدلول صف الوكيل الأخير — لاقتطاعه عند المقاطعة، ولحارس الصدى
+    // بلا استعلام إضافي في كل دورة (توفير ~100–200ms على المسار الحرج).
+    if (speaker === 'agent' && data && data.id) {
+      this.lastAgentTranscriptId = data.id;
+      this.lastAgentTranscriptContent = content;
+    }
     return data;
   }
 
@@ -261,6 +277,11 @@ export class CallSession {
   }
 
   async lastAgentTranscriptRow() {
+    // ذاكرة الجلسة أولاً: نفس العملية تُعيد استخدام الجلسة بين الدورات،
+    // فلا داعي لاستعلام قبل كل رد.
+    if (this.lastAgentTranscriptId && this.lastAgentTranscriptContent) {
+      return { id: this.lastAgentTranscriptId, speaker: 'agent', content: this.lastAgentTranscriptContent };
+    }
     if (this.lastAgentTranscriptId) {
       const { data, error } = await this.db
         .from('transcripts')

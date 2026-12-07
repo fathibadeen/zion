@@ -37,6 +37,7 @@ export class ChunkedTtsPipeline {
     this.firstAudioAt = null;
     this.startedAt = this.now();
     this.bytes = 0;
+    this.pcmBytes = 0;
     this.waiters = [];
   }
 
@@ -148,11 +149,16 @@ export class ChunkedTtsPipeline {
         this.onEvent({ type: 'tts.first_audio', index: item.index, latency_ms: this.firstAudioAt - this.startedAt });
       }
       if (audio) this.bytes += Buffer.byteLength(audio);
+      // PCM16 جاهز (إن وفّره المزود/الخط) — يُسلَّم مع المقطع كي يتجنّب العميل فك WAV
+      const pcm = result.pcm || null;
+      if (pcm) this.pcmBytes += Buffer.byteLength(pcm);
       this.onEvent({ type: 'tts.segment_ready', index: item.index, bytes: audio ? Buffer.byteLength(audio) : 0, queue_length: this.queueLength });
       yield {
         index: item.index,
         text: item.text,
         audio,
+        pcm,
+        sample_rate: result.sample_rate || null,
         format: result.format || null,
         mode: result.mode || null,
         generation: item.generation,

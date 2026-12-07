@@ -59,11 +59,40 @@ export async function ensureUserRow(authUser) {
 }
 
 /**
+ * كاش عضوية قصير (30 ثانية) داخل عملية الخادم.
+ * التحقق من العضوية استعلام كامل مع join الشركة على كل طلب — بما فيه بدء
+ * جلسة اختبار الصوت حيث يقع على المسار الحرج قبل أول صوت. المدة قصيرة حتى
+ * لا يتأخر إبطال عضو أو تغيير دوره أكثر من نصف دقيقة. النتائج السلبية
+ * (403) لا تُكاش، كي يرى العضو الجديد صلاحيته فوراً.
+ */
+const MEMBERSHIP_TTL_MS = 30_000;
+const MEMBERSHIP_CACHE_MAX = 500;
+const membershipCache = new Map();
+
+export function invalidateMembership(authUserId, organizationId) {
+  if (authUserId && organizationId) {
+    membershipCache.delete(`${authUserId}:${organizationId}`);
+    return;
+  }
+  if (authUserId) {
+    for (const key of membershipCache.keys()) {
+      if (key.startsWith(`${authUserId}:`)) membershipCache.delete(key);
+    }
+    return;
+  }
+  membershipCache.clear();
+}
+
+/**
  * التحقق من عضوية المستخدم في الشركة المطلوبة قبل أي عملية.
  * يعيد صف العضوية مع بيانات الشركة، أو خطأ 403.
  */
 export async function requireMembership(authUser, organizationId) {
   if (!organizationId) throw new ApiError(400, 'معرّف الشركة (organization_id) مطلوب');
+  const key = `${authUser.id}:${organizationId}`;
+  const cached = membershipCache.get(key);
+  if (cached && cached.expiresAt > Date.now()) return cached.value;
+
   const { data, error } = await supabase
     .from('organization_members')
     .select('id, role, status, organization_id, organizations!organization_members_organization_id_fkey(id, name, slug, status, business_type, plan, created_at)')
@@ -72,6 +101,8 @@ export async function requireMembership(authUser, organizationId) {
     .maybeSingle();
   if (error) throw new ApiError(500, 'تعذر التحقق من العضوية: ' + error.message);
   if (!data) throw new ApiError(403, 'لا تملك صلاحية الوصول إلى مساحة عمل هذه الشركة');
+  if (membershipCache.size >= MEMBERSHIP_CACHE_MAX) membershipCache.clear();
+  membershipCache.set(key, { value: data, expiresAt: Date.now() + MEMBERSHIP_TTL_MS });
   return data;
 }
 

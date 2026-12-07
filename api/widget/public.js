@@ -10,7 +10,11 @@ import { splitIntoSentences } from '../../engine/chunker.js';
 import { COST_RATES } from '../../engine/index.js';
 import { realtimeRegistry } from '../../engine/realtime/session.js';
 import { runTurn } from '../../engine/realtime/turn.js';
+import { isLikelyEcho } from '../../engine/echo-guard.js';
 import { ORPHEUS_SA_VOICES, DEFAULT_VOICE } from '../../engine/providers/tts.js';
+import { getPlatformProvider } from '../../engine/providers/platform-providers.js';
+import { transcribeUtterance, handleLiveSttAction, liveSttAvailable } from '../../engine/stt-live.js';
+import { warmTtsProvider } from '../../engine/voice-warmup.js';
 
 function cors(res, origin) {
   res.setHeader('Access-Control-Allow-Origin', origin || '*');
@@ -19,8 +23,17 @@ function cors(res, origin) {
   return res;
 }
 
-async function findByToken(token) {
-  if (!token) return null;
+/*
+ * كاش رمز الويدجت: كل طلب في مكالمة واحدة (فتح جلسة STT + إطار كل 100ms +
+ * دورة + إنهاء) كان يستعلم Supabase أولاً. قياس حي: 145ms لكل إطار منفردًا،
+ * وهي تُضاف مباشرة إلى زمن «توقف الكلام → رد». الكاش 20 ثانية (لا تعطيل
+ * فوري للويدجت يتأخر أكثر من ذلك).
+ */
+const TOKEN_CACHE_TTL_MS = 20_000;
+const TOKEN_CACHE_MAX = 300;
+const tokenCache = new Map();
+
+async function fetchByToken(token) {
   const { data } = await supabase
     .from('whatsapp_channels')
     .select('*')
@@ -28,6 +41,19 @@ async function findByToken(token) {
     .eq('provider', 'website')
     .maybeSingle();
   return data || null;
+}
+
+async function findByToken(token) {
+  if (!token) return null;
+  const key = String(token);
+  const hit = tokenCache.get(key);
+  if (hit && Date.now() - hit.at < TOKEN_CACHE_TTL_MS) return hit.row;
+  const row = await fetchByToken(key);
+  if (row) {
+    tokenCache.set(key, { row, at: Date.now() });
+    if (tokenCache.size > TOKEN_CACHE_MAX) tokenCache.delete(tokenCache.keys().next().value);
+  }
+  return row;
 }
 
 function originAllowed(channel, origin) {
@@ -68,7 +94,7 @@ export default async function handler(req, res) {
         agent: { name: agent.name, greeting: agent.greeting, voice_id: agent.voice_id, dialect: agent.dialect },
         welcome_message: (channel.settings && channel.settings.welcome_message) || 'مرحباً! اضغط للاتصال بوكيلنا الصوتي.',
         theme: (channel.settings && channel.settings.theme) || { primary: '#10B981', dark: true },
-        engine: { stt: 'browser', tts: 'server', llm: 'server' },
+        engine: { stt: liveSttAvailable() ? 'deepgram-stream' : 'browser', tts: 'server', llm: 'server' },
       });
     }
 
@@ -76,6 +102,49 @@ export default async function handler(req, res) {
 
     const body = req.body || {};
     const action = body.action;
+
+    /*
+     * بث STT حي (Deepgram Nova-3) — يُقلّل زمن «توقّف الكلام → النص» إلى
+     * ~300ms بدل انتظار مؤقّت الصمت 750ms في المتصفح. نفس رمز الويدجت.
+     */
+    const live = await handleLiveSttAction(String(action || ''), body);
+    if (live) {
+      if (live.status >= 400) console.error('[widget] stt-live', action, live.body && live.body.error);
+      return res.status(live.status).json(live.body);
+    }
+
+    /*
+     * تحويل مقطع صوتي إلى نص عبر الخادم — Deepgram REST أولًا ثم Groq Whisper
+     * (نفس السلوك السابق حين لا يوجد مفتاح Deepgram). لا مفتاح مزود للعميل.
+     */
+    if (action === 'stt') {
+      const audioBase64 = String(body.audio_base64 || '');
+      if (!audioBase64) return res.status(400).json({ error: 'مقطع صوتي مطلوب' });
+      const pcm = Buffer.from(audioBase64, 'base64');
+      if (pcm.length > 8 * 1024 * 1024) return res.status(413).json({ error: 'المقطع الصوتي كبير جداً' });
+      if (pcm.length < 6400) return res.status(200).json({ ok: true, text: '', reason: 'too_short' });
+      const stt = await getPlatformProvider('stt');
+      if (!stt.apiKey && !process.env.GROQ_API_KEY && !process.env.DEEPGRAM_API_KEY) {
+        return res.status(503).json({ error: 'مزود التعرف على الكلام غير مهيأ' });
+      }
+      try {
+        const result = await transcribeUtterance(pcm, {
+          sampleRate: Number(body.sample_rate) || 48000,
+          language: 'ar',
+          sttSettings: { apiKey: stt.apiKey, model: stt.model },
+        });
+        return res.status(200).json({
+          ok: true,
+          text: result.text,
+          confidence: result.confidence,
+          provider: result.provider,
+          model: result.model,
+          fallback: Boolean(result.fallback),
+        });
+      } catch (err) {
+        return res.status(502).json({ error: String((err && err.message) || err).slice(0, 160) });
+      }
+    }
 
     /* بدء الجلسة — نفس مسار اختبار المتصفح (سجل مكالمة حقيقي) */
     if (action === 'start') {
@@ -105,25 +174,38 @@ export default async function handler(req, res) {
         .single();
       if (error) throw new Error('تعذر إنشاء الجلسة: ' + error.message);
       const greeting = (agent.greeting || 'هلا وغلا فيك، كيف أقدر خدمك؟').trim();
+      // تسخين مزود الصوت بالتوازي مع التجهيز — أول عبارة لا تدفع TLS/تهيئة النموذج
+      void warmTtsProvider(agent.voice_id);
       // جهّز جلسة المحرك الآن (بالتوازي مع كتابة الترحيب) — أول دورة تبدأ فورًا
       const rt = realtimeRegistry.open({ organizationId: orgId, conversationId: call.id, agentId: agent.id, channel: 'browser' });
       const sessionPrep = CallSession.load({ organizationId: orgId, callId: call.id })
         .then((loaded) => { rt.callSession = loaded; return loaded; })
         .catch((err) => { console.error('[widget] session preload:', err.message); return null; });
-      await supabase.from('call_events').insert([
-        { call_id: call.id, organization_id: orgId, event_type: 'channel.answered', sequence: 1, payload: { source: 'website_widget', via: 'WebSocket (browser mic)' } },
-        { call_id: call.id, organization_id: orgId, event_type: 'engine.session_started', sequence: 2, payload: { session_id: sessionId, agent: agent.name, channel: 'website_widget', voice: agent.voice_id } },
-        { call_id: call.id, organization_id: orgId, event_type: 'browser.stt_active', sequence: 3, payload: { provider: 'web-speech-api', note: 'التعرف على الكلام في المتصفح ثم المعالجة في المحرك' } },
+      const logStart = (p) => p.then((r) => { if (r && r.error) console.error('[widget] start logging:', r.error.message); }, (e) => console.error('[widget] start logging:', e.message));
+      // كل كتابات البدء بالتوازي مع تحميل الجلسة: كانت متسلسلة (أحداث ← ترحيب ←
+      // استهلاك ← تحميل) فتؤخّر أول صوت. صف الترحيب نُعيد معرّفه إلى الجلسة
+      // المحمّلة كي لا يستعلم حارس الصدى عن آخر نص للوكيل في أول دورة.
+      const [greetingRow, , , loaded] = await Promise.all([
+        supabase.from('transcripts').insert({ call_id: call.id, organization_id: orgId, speaker: 'agent', content: greeting, starts_at: 0 }).select('id').single(),
+        logStart(supabase.from('call_events').insert([
+          { call_id: call.id, organization_id: orgId, event_type: 'channel.answered', sequence: 1, payload: { source: 'website_widget', via: 'WebSocket (browser mic)' } },
+          { call_id: call.id, organization_id: orgId, event_type: 'engine.session_started', sequence: 2, payload: { session_id: sessionId, agent: agent.name, channel: 'website_widget', voice: agent.voice_id } },
+          { call_id: call.id, organization_id: orgId, event_type: 'browser.stt_active', sequence: 3, payload: { provider: 'web-speech-api', note: 'التعرف على الكلام في المتصفح ثم المعالجة في المحرك' } },
+        ])),
+        logStart(supabase.from('usage_records').insert({
+          organization_id: orgId, call_id: call.id, agent_id: agent.id, provider: 'groq-preview',
+          usage_type: 'tts_characters', quantity: greeting.length, unit: 'character',
+          estimated_cost: Number((greeting.length * COST_RATES.tts_per_character).toFixed(6)),
+        })),
+        sessionPrep,
       ]);
-      await supabase.from('transcripts').insert({ call_id: call.id, organization_id: orgId, speaker: 'agent', content: greeting, starts_at: 0 });
-      await supabase.from('usage_records').insert({
-        organization_id: orgId, call_id: call.id, agent_id: agent.id, provider: 'groq-preview',
-        usage_type: 'tts_characters', quantity: greeting.length, unit: 'character',
-        estimated_cost: Number((greeting.length * COST_RATES.tts_per_character).toFixed(6)),
-      });
-      await sessionPrep;
+      const greetingTranscriptId = (greetingRow && greetingRow.data && greetingRow.data.id) || null;
+      if (loaded && greetingTranscriptId) {
+        loaded.lastAgentTranscriptId = greetingTranscriptId;
+        loaded.lastAgentTranscriptContent = greeting;
+      }
       realtimeRegistry.sweep();
-      return res.status(201).json({ call_id: call.id, realtime_session_id: rt.sessionId, session_id: sessionId, greeting, chunks: splitIntoSentences(greeting, 200), generation_id: 1, agent: { name: agent.name, voice_id: agent.voice_id, dialect: agent.dialect } });
+      return res.status(201).json({ call_id: call.id, realtime_session_id: rt.sessionId, session_id: sessionId, greeting, greeting_transcript_id: greetingTranscriptId, chunks: splitIntoSentences(greeting, 200), generation_id: 1, agent: { name: agent.name, voice_id: agent.voice_id, dialect: agent.dialect } });
     }
 
     /*
@@ -164,18 +246,45 @@ export default async function handler(req, res) {
 
       const requestedVoice = body.voice_id || call.agent.voice_id;
       const voice = ORPHEUS_SA_VOICES.some((v) => v.id === requestedVoice) ? requestedVoice : DEFAULT_VOICE;
-      // الاستعلامات الثلاثة بالتوازي — لا تُسلسل قبل بدء التوليد
-      const [history] = await Promise.all([
+      // العميل الجديد يطلب PCM16 جاهزاً: بلا فك WAV ولا تضخّم base64 للـWAV في كل مقطع
+      const wantPcm = body.audio_format === 'pcm16';
+
+      // حارس الصدى وتاريخ المحادثة مستقلان → جلب واحد متوازٍ بدل استعلامين متتاليين.
+      // الذاكرة تكفي لآخر نص للوكيل بعد أول دورة، والاستعلام احتياط عند فقد الجلسة.
+      const [lastAgent, history] = await Promise.all([
+        call.lastAgentTranscriptRow(),
         call.getHistory(12, { excludeLastAgent: true }),
+      ]);
+
+      // طبقة حماية خادمية: جملة مطابقة لما نطقه الوكيل قبل لحظات = صدى ميكروفون.
+      // العميل يمنعها أساساً (نصف-مزدوج)؛ هذا يحمي العملاء القدامى والمتصفحات
+      // التي تُسلّم نتائج STT متأخرة بعد إيقاف التعرف.
+      if (isLikelyEcho(utterance, [lastAgent && lastAgent.content])) {
+        res.status(200);
+        res.setHeader('Content-Type', 'application/x-ndjson; charset=utf-8');
+        res.setHeader('Cache-Control', 'no-store, no-transform');
+        if (typeof res.flushHeaders === 'function') res.flushHeaders();
+        const sendEcho = (ev) => { try { res.write(JSON.stringify(ev) + '\n'); } catch { /* مقبس مغلق */ } };
+        sendEcho({ type: 'session', realtime_session_id: rt.sessionId, state: rt.state.state, channel: 'website_widget', voice });
+        sendEcho({ type: 'echo_ignored', text: utterance.slice(0, 240) });
+        sendEcho({ type: 'done', reply: '', echo_ignored: true, generation_id: rt.activeGenerationId });
+        await call.addEvent('stt.echo_ignored', { source: 'website_widget', chars: utterance.length });
+        if (!res.writableEnded) res.end();
+        return;
+      }
+
+      // تاريخ المحادثة مطلوب قبل التوليد؛ أما الكتابة في السجل فليست شرطاً لبدء الصوت.
+      // انتظارها كان يضيف ~1.9s مقاسة قبل أول حرف من الرد (اختبار حي).
+      void Promise.all([
         call.addTranscript('caller', utterance, { sttProvider: call.stt.name }),
         call.addEvent('stt.completed', {
           provider: call.stt.name, model: call.stt.model,
           source: body.stt_source || 'website-widget', language: 'ar-SA',
         }),
-      ]);
-      await call.addEvent('engine.stream_opened', {
-        realtime_session_id: rt.sessionId, channel: 'website_widget', state: rt.state.state,
-      });
+        call.addEvent('engine.stream_opened', {
+          realtime_session_id: rt.sessionId, channel: 'website_widget', state: rt.state.state,
+        }),
+      ]).catch((err) => console.error('[widget] logging:', err.message));
 
       res.status(200);
       res.setHeader('Content-Type', 'application/x-ndjson; charset=utf-8');
@@ -210,15 +319,19 @@ export default async function handler(req, res) {
           if (event.type === 'audio') {
             spoken += (spoken ? ' ' : '') + event.text;
             if (event.audio) audioBytes += event.audio.length;
+            const usePcm = wantPcm && event.pcm && event.pcm.length;
             send({
               type: 'audio',
               index: event.index,
               text: event.text,
-              format: event.format,
+              format: usePcm ? 'pcm16' : event.format,
               mode: event.mode,
+              sample_rate: usePcm ? event.sample_rate : null,
               generation_id: event.generation_id,
               first_audio_ms: event.first_audio_ms,
-              audio_base64: event.audio ? Buffer.from(event.audio).toString('base64') : null,
+              audio_base64: usePcm
+                ? Buffer.from(event.pcm).toString('base64')
+                : (event.audio ? Buffer.from(event.audio).toString('base64') : null),
               error: event.error,
             });
             continue;

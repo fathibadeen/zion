@@ -34,9 +34,15 @@ function splitAtWordBoundary(text, maxChars) {
 }
 
 export class SentenceAssembler {
-  constructor({ maxChars = 180, minChars = 12 } = {}) {
+  /**
+   * @param {{maxChars?: number, minChars?: number, firstMinChars?: number}} options
+   * firstMinChars: حد أدنى أقصر للمقطع **الأول** فقط — يسمح بنطق مقدمة قصيرة
+   * («أبشر»، «ولا يهمك») قبل اكتمال بقية الرد، فيتقدّم أول صوت مئات الأجزاء من الثانية.
+   */
+  constructor({ maxChars = 180, minChars = 12, firstMinChars } = {}) {
     this.maxChars = maxChars;
     this.minChars = minChars;
+    this.firstMinChars = Number.isFinite(firstMinChars) ? Math.max(1, firstMinChars) : minChars;
     this.buffer = '';
     this.index = 0;
     this.closed = false;
@@ -57,7 +63,8 @@ export class SentenceAssembler {
       if (boundary < 0) break;
       const piece = trimSegment(this.buffer.slice(0, boundary + 1));
       const rest = this.buffer.slice(boundary + 1);
-      if (piece.length >= this.minChars && piece.length <= this.maxChars) {
+      const minAllowed = this.index === 0 ? this.firstMinChars : this.minChars;
+      if (piece.length >= minAllowed && piece.length <= this.maxChars) {
         this.buffer = rest;
         if (piece) ready.push({ index: this.index++, text: piece });
         searchFrom = 0;
@@ -80,11 +87,12 @@ export class SentenceAssembler {
 
   /** موضع أول حد جملة مسموح بدءاً من offset، أو -1. */
   _boundary(offset = 0) {
+    const minAllowed = this.index === 0 ? this.firstMinChars : this.minChars;
     for (let i = offset; i < this.buffer.length; i += 1) {
       const ch = this.buffer[i];
       const next = this.buffer[i + 1];
       if (STRONG_END.test(ch)) return i;
-      if (SOFT_END.test(ch) && i + 1 >= this.minChars && next === ' ') return i;
+      if (SOFT_END.test(ch) && i + 1 >= minAllowed && next === ' ') return i;
     }
     return -1;
   }

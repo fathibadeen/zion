@@ -16,6 +16,7 @@ import { withApi, requireUser, requireMembership, getOrgId, ApiError } from '../
 import { CallSession } from '../../engine/session.js';
 import { realtimeRegistry } from '../../engine/realtime/session.js';
 import { runTurn } from '../../engine/realtime/turn.js';
+import { isLikelyEcho } from '../../engine/echo-guard.js';
 import { SESSION_STATE } from '../../engine/realtime/states.js';
 import { DEFAULT_VOICE } from '../../engine/providers/tts.js';
 import { COST_RATES } from '../../engine/index.js';
@@ -83,12 +84,29 @@ export default withApi(async (req, res) => {
     throw new ApiError(409, `المحرك في حالة ${session.state.state} — أنهِ الدور الجاري أو قاطع أولاً`);
   }
 
+  // نفس حماية الودجت: جملة مطابقة لآخر نطق للوكيل = صدى ميكروفون، لا دورة جديدة.
+  const lastAgentRow = await call.lastAgentTranscriptRow();
+  if (isLikelyEcho(utterance, [lastAgentRow && lastAgentRow.content])) {
+    res.status(200);
+    res.setHeader('Content-Type', 'application/x-ndjson; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-store, no-transform');
+    if (typeof res.flushHeaders === 'function') res.flushHeaders();
+    const sendEcho = (ev) => { try { res.write(JSON.stringify(ev) + '\n'); } catch { /* مقبس مغلق */ } };
+    sendEcho({ type: 'session', realtime_session_id: session.sessionId, state: session.state.state, channel: session.channelType });
+    sendEcho({ type: 'echo_ignored', text: utterance.slice(0, 240) });
+    sendEcho({ type: 'done', reply: '', echo_ignored: true, generation_id: session.activeGenerationId });
+    await call.addEvent('stt.echo_ignored', { source: body.stt_source || 'realtime-stream', chars: utterance.length });
+    return res.end();
+  }
+
   session.context.systemPrompt = call.systemPrompt;
   session.metrics.turnId = session.turns + 1;
   session.metrics.mark('speech_end');
   const history = await call.getHistory(12, { excludeLastAgent: true });
 
-  await Promise.all([
+  // التسجيل ليس شرطاً لبدء التوليد: انتظار كتابات قاعدة البيانات كان يضيف
+  // ~1.9s مقاسة قبل أول حرف من الرد (اختبار حي على /api/widget/public).
+  void Promise.all([
     call.addTranscript('caller', utterance, { sttProvider: call.stt.name }),
     call.addEvent('stt.completed', {
       provider: call.stt.name,
@@ -97,12 +115,12 @@ export default withApi(async (req, res) => {
       language: body.language || 'ar-SA',
       interim_used: Boolean(body.had_interim),
     }),
-  ]);
-  await call.addEvent('engine.stream_opened', {
-    realtime_session_id: session.sessionId,
-    channel: session.channelType,
-    state: session.state.state,
-  });
+    call.addEvent('engine.stream_opened', {
+      realtime_session_id: session.sessionId,
+      channel: session.channelType,
+      state: session.state.state,
+    }),
+  ]).catch((err) => console.error('[engine:stream] logging:', err.message));
 
   // رؤوس NDJSON — بلا تخزين ولا ضغط كي تصل الأحداث فوراً
   res.status(200);
@@ -122,6 +140,8 @@ export default withApi(async (req, res) => {
   });
 
   const voice = body.voice_id && String(body.voice_id) ? String(body.voice_id) : call.agent.voice_id || DEFAULT_VOICE;
+  // العميل الجديد يطلب PCM16 جاهزاً: بلا فك WAV ولا تضخّم base64 للـWAV في كل مقطع
+  const wantPcm = body.audio_format === 'pcm16';
   let spoken = '';
   let audioBytes = 0;
   let interrupted = false;
@@ -144,16 +164,20 @@ export default withApi(async (req, res) => {
       if (event.type === 'audio') {
         spoken += (spoken ? ' ' : '') + event.text;
         if (event.audio) audioBytes += event.audio.length;
+        const usePcm = wantPcm && event.pcm && event.pcm.length;
         writeEvent(res, {
           type: 'audio',
           index: event.index,
           text: event.text,
-          format: event.format,
+          format: usePcm ? 'pcm16' : event.format,
           mode: event.mode,
+          sample_rate: usePcm ? event.sample_rate : null,
           generation_id: event.generation_id,
           first_audio_ms: event.first_audio_ms,
           queue_length: event.queue_length,
-          audio_base64: event.audio ? Buffer.from(event.audio).toString('base64') : null,
+          audio_base64: usePcm
+            ? Buffer.from(event.pcm).toString('base64')
+            : (event.audio ? Buffer.from(event.audio).toString('base64') : null),
           error: event.error,
         });
         continue;

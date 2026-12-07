@@ -1,0 +1,74 @@
+{
+  "at": "2026-12-07T11:32:30.131Z",
+  "voice": "abdullah",
+  "runs": 2,
+  "tts": {
+    "opener": {
+      "chars": 5,
+      "samples_ms": [
+        417,
+        347
+      ],
+      "p50_ms": 416.6,
+      "p95_ms": 416.6,
+      "wav_bytes": 23110,
+      "pcm_bytes": 23032
+    },
+    "greeting": {
+      "chars": 56,
+      "samples_ms": [
+        773,
+        773
+      ],
+      "p50_ms": 773.4,
+      "p95_ms": 773.4,
+      "wav_bytes": 161350,
+      "pcm_bytes": 161272
+    },
+    "sentence": {
+      "chars": 74,
+      "samples_ms": [
+        1094,
+        1096
+      ],
+      "p50_ms": 1095.9,
+      "p95_ms": 1095.9,
+      "wav_bytes": 265030,
+      "pcm_bytes": 264952
+    },
+    "warm": {
+      "warmup_ms": 367,
+      "warmup_ok": true,
+      "after_warm_p50_ms": 377.6,
+      "samples_ms": [
+        378,
+        345
+      ]
+    },
+    "cache_hit": {
+      "p50_ms": 0.1
+    }
+  },
+  "stt": {
+    "file": "artifacts/voice-samples/orpheus-abdullah.wav",
+    "bytes": 199750,
+    "samples_ms": [
+      237,
+      216
+    ],
+    "p50_ms": 237.2,
+    "text_chars": 53,
+    "text": "أهلا بك في عيادات النخبة معك عبدالله كيف أقدر أساعدك؟"
+  },
+  "transport": {},
+  "clauses": {
+    "count": 2,
+    "max_chars": 109,
+    "first_chars": 109,
+    "legacy_sentences": 1,
+    "items": [
+      "دوامنا من تسعة الصباح إلى ستة المساء، وأقدر أحجز لك موعد في أي وقت يناسبك. هلا وغلا فيك، أنا عبدالله من زيون.",
+      "كيف أقدر أخدمك اليوم؟"
+    ]
+  }
+}

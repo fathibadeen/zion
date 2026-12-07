@@ -29,3 +29,6 @@ dist-ssr
 *.sw?
 .vite-source-tags.js
 /freebuff-sites-build/
+
+# كاش الصوت المحلي (engine/voice-cache.js)
+.cache/

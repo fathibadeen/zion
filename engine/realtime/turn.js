@@ -17,7 +17,7 @@
  */
 import { SESSION_STATE } from './states.js';
 import { SentenceAssembler } from './sentences.js';
-import { ChunkedTtsPipeline } from './tts-pipeline.js';
+import { createOrpheusPipeline, CLAUSE_MAX_CHARS } from './orpheus-pipeline.js';
 
 function abortError() {
   const err = new Error('أُلغيت الدورة (barge-in)');
@@ -46,9 +46,9 @@ export async function* runTurn({
   signal,
   voice,
   tool = null,
-  maxChars = 180,
-  prefetch = 2,
-  maxQueued = 6,
+  maxChars = CLAUSE_MAX_CHARS,
+  prefetch = 3,
+  maxQueued = 8,
   onEvent,
   now = () => Date.now(),
 }) {
@@ -67,8 +67,8 @@ export async function* runTurn({
   session.state.transition(SESSION_STATE.PROCESSING, 'utterance_received');
   yield emit({ type: 'state', state: session.state.state, generation_id: generationId });
 
-  const pipeline = new ChunkedTtsPipeline({
-    synthesize: (text, opts) => tts.synthesize(text, { voice: voice || opts.voice, generation: opts.generation }),
+  const pipeline = createOrpheusPipeline({
+    tts,
     voice,
     maxChars,
     prefetch,
@@ -86,7 +86,7 @@ export async function* runTurn({
   let pipelineError = null;
   let aborted = false;
 
-  const assembler = new SentenceAssembler({ maxChars });
+  const assembler = new SentenceAssembler({ maxChars, firstMinChars: 2 });
 
   const tokenInput = {
     systemPrompt,
@@ -186,6 +186,8 @@ export async function* runTurn({
         text: chunk.text,
         generation_id: generationId,
         audio: chunk.audio || null,
+        pcm: chunk.pcm || null,
+        sample_rate: chunk.sample_rate || null,
         format: chunk.format,
         mode: chunk.mode,
         error: chunk.error ? String(chunk.error.message || chunk.error).slice(0, 160) : null,

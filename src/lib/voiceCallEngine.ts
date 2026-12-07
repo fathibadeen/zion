@@ -8,6 +8,8 @@
  *  - تشخيصات قابلة للقياس فقط: مراحل، زمن STT/LLM/TTS، مستوى الدخل، أخطاء، إعادة اتصال
  */
 
+import { PcmCapture, pcmToBase64 } from './pcmCapture';
+
 export type CallPhase =
   | 'idle' | 'connecting' | 'connected' | 'listening' | 'processing'
   | 'speaking' | 'interrupted' | 'reconnecting' | 'muted' | 'ended' | 'error';
@@ -49,6 +51,8 @@ interface QueuedChunk {
   /** صوت جاهز من مسار البث (NDJSON) — يُشغَّل مباشرة بدل طلب /api/voices */
   audioBase64?: string | null;
   format?: string | null;
+  /** معدل عينة PCM16 القادم من الخادم (virtual) */
+  sampleRate?: number | null;
   played: boolean;
   cancelled: boolean;
   /** جلب /api/voices بدأ لهذا المقطع (للمسار الدفعي/الترحيب) */
@@ -60,6 +64,19 @@ const SILENCE_MS = 800;
 const MIN_SPEECH_MS = 320;
 const BARGE_GUARD_MS = 380;
 const MIC_LEVEL_DECAY = 0.82; // تنعيم المؤشر (منع اهتزاز إعادة التصيير)
+/** نافذة صمت بعد نطق الوكيل قبل إعادة فتح الميكروفون — تمنع سماعه لنفسه (صدى السماعة) */
+const ECHO_GUARD_MS = 950;
+/** عتبة طاقة المقاطعة: أعلى من الصدى والضجيج، وتتطلب إطارين متتاليين */
+const BARGE_LEVEL = 0.16;
+
+const AR_DIACRITICS = /[\u0610-\u061A\u064B-\u065F\u0670\u06D6-\u06ED]/g;
+function normalizeArabic(text: string): string {
+  return String(text || '').toLowerCase()
+    .replace(AR_DIACRITICS, '')
+    .replace(/[إأآٱا]/g, 'ا').replace(/ى/g, 'ي').replace(/ة/g, 'ه')
+    .replace(/ؤ/g, 'و').replace(/ئ/g, 'ي')
+    .replace(/[^\p{L}\p{N}\s]/gu, ' ').replace(/\s+/g, ' ').trim();
+}
 
 export class VoiceCallEngine {
   private opts: VoiceCallOptions;
@@ -98,6 +115,13 @@ export class VoiceCallEngine {
   private rafId: number | null = null;
   private freqData: Uint8Array | null = null;
 
+  /** وضع التعرف: متصفح (Web Speech) أو خادم (Groq Whisper) عند الحجب/عدم الدعم */
+  private sttMode: 'browser' | 'server' = 'browser';
+  private pcmCapture: PcmCapture | null = null;
+  private captureStartedAt = 0;
+  private captureLastVoice = 0;
+  private lastServerTick = 0;
+
   private sttStart = 0;
   private lastSttLatency: number | null = null;
   private lastLlmLatency: number | null = null;
@@ -107,6 +131,10 @@ export class VoiceCallEngine {
   private lastProcessedAt = 0;
   private agentAudioStart = 0;
   private agentSpeaking = false;
+  /** آخر لحظة انتهى فيها صوت الوكيل + آخر نص نطقه — لفلترة الصدى */
+  private lastAgentSpeechEnd = 0;
+  private recentAgentText = '';
+  private bargeStreak = 0;
 
   constructor(opts: VoiceCallOptions) {
     this.opts = opts;
@@ -180,9 +208,9 @@ export class VoiceCallEngine {
       this.enqueueSpeech(data.greeting, data.chunks || [data.greeting]);
 
       this.setupRecognition();
-      this.startListening();
       this.startLevelLoop();
-      this.setPhase('listening');
+      // لا نفتح الميكروفون أثناء الترحيب — scheduleFinish يفتحه بعد انتهاء صوته ونافذة الصدى
+      this.setPhase('connected');
     } catch (err) {
       this.lastError = err instanceof Error ? err.message : 'تعذر الاتصال';
       this.opts.onError?.(this.lastError);
@@ -224,6 +252,8 @@ export class VoiceCallEngine {
     analyser.smoothingTimeConstant = 0.6;
     source.connect(analyser);
     this.freqData = new Uint8Array(analyser.frequencyBinCount);
+    if (ctx.state === 'suspended') void ctx.resume().catch(() => {});
+    this.pcmCapture = new PcmCapture(ctx, this.mediaStream);
   }
 
   /**
@@ -249,9 +279,14 @@ export class VoiceCallEngine {
       const raw = Math.min(1, (sum / (46 * 128)) * 2.4);
       this.micLevelSmoothed = this.micLevelSmoothed * MIC_LEVEL_DECAY + raw * (1 - MIC_LEVEL_DECAY);
 
-      // VAD محلي: كلام حقيقي أثناء صوت الوكيل = مقاطعة (بعد حماية الصدى)
-      if (raw > 0.12) { this.consecutiveSilence = 0; this.detectBargeIn(); }
-      else this.consecutiveSilence++;
+      // VAD محلي: كلام حقيقي أثناء صوت الوكيل = مقاطعة (إطاران فوق العتبة، بعد حماية الصدى)
+      if (raw > BARGE_LEVEL) { this.consecutiveSilence = 0; this.bargeStreak++; this.detectBargeIn(); }
+      else { this.consecutiveSilence++; this.bargeStreak = 0; }
+      // وضع التعرّف السحابي: VAD يحوّل الكلام إلى مقطع PCM ويُرسله للخادم (~10Hz)
+      if (this.sttMode === 'server' && performance.now() - this.lastServerTick >= 100) {
+        this.lastServerTick = performance.now();
+        this.tickServerStt(raw);
+      }
 
       const now = performance.now();
       const emit = now - this.lastLevelEmit >= VoiceCallEngine.LEVEL_INTERVAL_MS
@@ -261,8 +296,9 @@ export class VoiceCallEngine {
         this.opts.onLevel?.(this.micLevelSmoothed);
       }
 
-      // إيقاف الحلقة بعد 3 ثوانٍ صمت متواصل (بلا كلام ولا تشغيل) — استئناف عند النشاط
-      if (this.consecutiveSilence > 36 && !this.agentSpeaking && this.micLevelSmoothed < 0.02) {
+      // إيقاف الحلقة بعد 3 ثوانٍ صمت متواصل (بلا كلام ولا تشغيل) — استئناف عند النشاط.
+      // في وضع التعرّف السحابي لا نوقفها: هي مصدر VAD الوحيد.
+      if (this.sttMode !== 'server' && this.consecutiveSilence > 36 && !this.agentSpeaking && this.micLevelSmoothed < 0.02) {
         this.levelLoopActive = false;
         return;
       }
@@ -276,11 +312,38 @@ export class VoiceCallEngine {
     if (!this.levelLoopActive && !this.ended) this.startLevelLoop();
   }
 
+  /* ---------------------- حماية الصدى (نصف-مزدوج) ---------------------- */
+  /** هل يجب إبقاء الميكروفون مغلقاً الآن؟ (نطق جارٍ / نافذة صمت / صوت مجدول) */
+  private echoGuardActive(): boolean {
+    if (this.agentSpeaking) return true;
+    if (Date.now() - this.lastAgentSpeechEnd < ECHO_GUARD_MS) return true;
+    const ctx = this.audioContext;
+    if (ctx && (this.activeSources.length > 0 || this.scheduledUntil - ctx.currentTime > 0.05)) return true;
+    return false;
+  }
+
+  /** كلام يشبه آخر رد للوكيل = صدى ميكروفون (طبقة ثانية بعد القفل الزمني) */
+  private isEchoText(text: string): boolean {
+    const caller = normalizeArabic(text);
+    if (!caller) return false;
+    const spoken = normalizeArabic(this.recentAgentText);
+    if (!spoken) return false;
+    if (caller.length >= 12 && spoken.includes(caller)) return true;
+    const callerTokens = caller.split(' ');
+    if (callerTokens.length < 4) return false;
+    const left = new Set(callerTokens);
+    const right = new Set(spoken.split(' '));
+    let shared = 0;
+    for (const token of left) if (right.has(token)) shared += 1;
+    return shared / Math.max(1, left.size + right.size - shared) >= 0.78;
+  }
+
   /* --------------------- STT مستمر (Web Speech API) --------------------- */
   private setupRecognition() {
     const SR = (window as any).SpeechRecognition || (window as any).webkitSpeechRecognition;
     if (!SR) {
-      this.opts.onError?.('متصفحك لا يدعم التعرف الصوتي — استخدم تبويب المحادثة النصية');
+      // متصفح بلا Web Speech (مثل Firefox) → تعرّف حقيقي على الخادم بنفس الميكروفون
+      this.sttMode = 'server';
       return;
     }
     this.recognition = new SR();
@@ -291,6 +354,8 @@ export class VoiceCallEngine {
     this.recognition.onresult = (e: any) => {
       if (!this.recognition) return;
       if (this.muted || this.ended) return;
+      // نصف-مزدوج: لا نستمع لصوت الوكيل أو ذيله — أساس منع الرد على النفس
+      if (this.echoGuardActive()) return;
       let interim = '';
       for (let i = e.resultIndex; i < e.results.length; i++) {
         const r = e.results[i];
@@ -308,11 +373,16 @@ export class VoiceCallEngine {
     this.recognition.onerror = (e: any) => {
       if (!this.recognition) return;
       const err = String(e?.error || '');
-      if (err === 'not-allowed' || err === 'service-not-allowed') {
+      if (err === 'not-allowed') {
         this.lastError = 'المتصفح منع الميكروفون — اسمح بالوصول من إعدادات الموقع ثم أعد الاتصال';
         this.opts.onError?.(this.lastError);
         this.stopListening();
         this.setPhase('error');
+        return;
+      }
+      if (err === 'service-not-allowed' || err === 'language-not-supported' || err === 'network') {
+        // خدمة تعرّف المتصفح محجوبة/غير متاحة → نحوّل للمسار السحابي بدل الفشل
+        this.useServerStt();
         return;
       }
       if (err === 'audio-capture') {
@@ -322,26 +392,14 @@ export class VoiceCallEngine {
         this.setPhase('error');
         return;
       }
-      if (err === 'language-not-supported') {
-        this.lastError = 'لغة التعرف ar-SA غير مدعومة في هذا المتصفح';
-        this.opts.onError?.(this.lastError);
-        this.stopListening();
-        this.setPhase('error');
-        return;
-      }
-      if (err === 'network') {
-        this.networkErrors++;
-        this.handleReconnect();
-        return;
-      }
       // 'no-speech' / 'aborted' / 'unknown' — إعادة تشغيل هادئة (لا إظهار خطأ)
-      if (this.listening && !this.ended && !this.muted) {
+      if (this.listening && !this.ended && !this.muted && !this.echoGuardActive()) {
         setTimeout(() => { try { this.recognition?.start(); } catch { /* already started */ } }, 200);
       }
     };
     this.recognition.onend = () => {
       if (!this.recognition) return;
-      if (this.listening && !this.ended && !this.muted) {
+      if (this.listening && !this.ended && !this.muted && !this.echoGuardActive()) {
         setTimeout(() => { try { this.recognition?.start(); } catch { /* already started */ } }, 150);
       }
     };
@@ -367,6 +425,15 @@ export class VoiceCallEngine {
   }
 
   startListening() {
+    if (this.echoGuardActive()) return; // لا فتح للميكروفون أثناء/قبيل انتهاء صوت الوكيل
+    if (this.sttMode === 'server') {
+      // التعرّف السحابي يستخدم PCM من الميكروفون المفتوح — لا محرك متصفح
+      if (!this.pcmCapture || this.listening) return;
+      this.listening = true;
+      this.captureLastVoice = performance.now();
+      if (!this.agentSpeaking) this.setPhase('listening');
+      return;
+    }
     if (!this.recognition) return;
     if (this.listening) return;
     this.listening = true;
@@ -381,7 +448,72 @@ export class VoiceCallEngine {
   }
   stopListening() {
     this.listening = false;
+    if (this.sttMode === 'server') { this.pcmCapture?.reset(); return; }
     try { this.recognition?.stop(); } catch { /* ignore */ }
+  }
+
+  /** تحويل للمسار السحابي حين يُحجب تعرّف المتصفح — بدل تعطيل المكالمة. */
+  private useServerStt() {
+    if (this.sttMode === 'server') return;
+    this.sttMode = 'server';
+    this.stopListening();
+    if (this.recognition) {
+      this.recognition.onresult = null; this.recognition.onerror = null; this.recognition.onend = null;
+      try { this.recognition.abort?.(); } catch { /* ok */ }
+      this.recognition = null;
+    }
+    this.setPhase('listening', { stt: 'server' });
+    this.lastError = null;
+    this.startListening();
+  }
+
+  /* ------------------ VAD + إرسال المقطع للتعرّف السحابي ------------------ */
+  private tickServerStt(raw: number) {
+    if (this.sttMode !== 'server' || !this.listening || this.muted || this.ended || this.echoGuardActive()) {
+      if (this.pcmCapture?.isRecording) this.pcmCapture.reset();
+      return;
+    }
+    const now = performance.now();
+    const threshold = 0.1;
+    if (raw >= threshold) {
+      this.captureLastVoice = now;
+      if (!this.pcmCapture?.isRecording) {
+        this.pcmCapture?.start();
+        this.captureStartedAt = now;
+      }
+    } else if (this.pcmCapture?.isRecording && now - this.captureLastVoice > 750) {
+      void this.finishServerUtterance();
+    }
+  }
+
+  private async finishServerUtterance() {
+    const captured = this.pcmCapture?.stop();
+    if (!captured || captured.pcm.length < 6400) return; // أقل من ~0.2 ثانية
+    this.stopListening();
+    this.setPhase('processing');
+    try {
+      const res = await fetch(`${this.opts.apiBase || ''}/api/engine/stt`, {
+        method: 'POST',
+        headers: this.authHeaders(),
+        body: JSON.stringify({
+          organization_id: this.opts.organizationId,
+          audio_base64: pcmToBase64(captured.pcm),
+          sample_rate: captured.sampleRate,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'تعذر التعرف على الكلام');
+      const text = String(data.text || '').trim();
+      if (!text || text.length < 2) { if (!this.ended) this.startListening(); return; }
+      this.lastSttLatency = Math.round(performance.now() - this.captureStartedAt);
+      this.speechStart = this.captureStartedAt;
+      this.finalizeUtterance(text);
+    } catch (err: any) {
+      this.networkErrors += 1;
+      this.lastError = String((err && err.message) || err).slice(0, 140);
+      this.opts.onError?.(this.lastError);
+      if (!this.ended && !this.muted) this.startListening();
+    }
   }
 
   setMuted(muted: boolean) {
@@ -405,6 +537,8 @@ export class VoiceCallEngine {
     const speechMs = this.speechStart ? Date.now() - this.speechStart : MIN_SPEECH_MS + 1;
     if (this.lastSttLatency == null || this.speechStart) this.lastSttLatency = speechMs;
     if (speechMs < MIN_SPEECH_MS && text.length < 4) return;
+    if (this.isEchoText(text)) return; // كلام يشبه آخر رد للوكيل → صدى
+    this.recentAgentText = ''; // دور جديد — لا مرجع صدى قديم
     // منع تكرار المعالجة (إعادة محاولة/شبكة) لنفس الجملة خلال 1.5 ثانية
     const now = Date.now();
     if (text === this.lastProcessedText && now - this.lastProcessedAt < 1500) return;
@@ -421,9 +555,11 @@ export class VoiceCallEngine {
     if (!this.agentSpeaking || this.muted) return;
     const since = Date.now() - this.agentAudioStart;
     if (since < BARGE_GUARD_MS) return;
+    if (this.bargeStreak < 2) return; // إطار واحد قد يكون صوت الوكيل/نقرة — لا تقاطع
     this.bargeIns++;
     this.cancelAllPlayback();
     this.setPhase('interrupted', { bargeIn: true });
+    this.startListening(); // المستخدم تكلم — أعد الاستماع له فوراً
   }
 
   cancelAllPlayback() {
@@ -440,6 +576,7 @@ export class VoiceCallEngine {
     if (this.finishTimer) { clearTimeout(this.finishTimer); this.finishTimer = null; }
     this.playing = false;
     this.agentSpeaking = false;
+    this.lastAgentSpeechEnd = 0; // المستخدم تكلم الآن — يسمح بالاستماع فوراً
     this.generation++;
     if (this.pendingAbort) { this.pendingAbort.abort('barge-in'); this.pendingAbort = null; }
     if (this.streamAbort) { this.streamAbort.abort('barge-in'); this.streamAbort = null; }
@@ -483,6 +620,7 @@ export class VoiceCallEngine {
         interrupt: this.agentSpeaking,
         channel: 'browser',
         voice_id: this.opts.voiceId,
+        audio_format: 'pcm16',
         stt_source: 'voice-call',
       }),
     });
@@ -517,6 +655,7 @@ export class VoiceCallEngine {
             generation: myGen,
             audioBase64: event.audio_base64 || null,
             format: event.format || null,
+            sampleRate: event.sample_rate || null,
             played: false,
             cancelled: false,
           });
@@ -614,6 +753,10 @@ export class VoiceCallEngine {
         }
         this.playing = true;
         this.agentSpeaking = true;
+        this.lastAgentSpeechEnd = 0;
+        // أقفل الميكروفون قبل جدولة الصوت — لا يسمع الوكيل نفسه أبداً
+        this.stopListening();
+        if (next.text) this.recentAgentText = (this.recentAgentText + ' ' + next.text).slice(-600);
         this.setPhase('speaking');
         if (!this.agentAudioStart) this.agentAudioStart = Date.now();
         this.wakeLevelLoop();
@@ -642,19 +785,50 @@ export class VoiceCallEngine {
     return bytes.buffer;
   }
 
+  /** يحوّل PCM16 (base64) إلى AudioBuffer مباشرة — بلا فك ترميز حاوية WAV. */
+  private pcm16ToAudioBuffer(ctx: AudioContext, base64: string, sampleRate: number): AudioBuffer | null {
+    const bytes = new Uint8Array(this.base64ToBuffer(base64));
+    const count = Math.floor(bytes.length / 2);
+    if (!count) return null;
+    const buffer = ctx.createBuffer(1, count, sampleRate || 24000);
+    const data = buffer.getChannelData(0);
+    for (let i = 0; i < count; i += 1) {
+      const lo = bytes[i * 2];
+      const hi = bytes[i * 2 + 1];
+      let value = (hi << 8) | lo;
+      if (value >= 0x8000) value -= 0x10000;
+      data[i] = value / 32768;
+    }
+    return buffer;
+  }
+
   /** يجدول المقطع على ساعة الصوت ويعود بعد بدء التشغيل (لا ينتظر نهايته). */
   private async playSegment(chunk: QueuedChunk): Promise<void> {
     if (!chunk.audioBase64) return;
     const ctx = this.ensurePlaybackContext();
     if (ctx) {
       try {
-        const buffer = await ctx.decodeAudioData(this.base64ToBuffer(chunk.audioBase64));
+        const buffer = chunk.format === 'pcm16'
+          ? this.pcm16ToAudioBuffer(ctx, chunk.audioBase64, Number(chunk.sampleRate) || 24000)
+          : await ctx.decodeAudioData(this.base64ToBuffer(chunk.audioBase64));
+        if (!buffer) return;
         const src = ctx.createBufferSource();
         src.buffer = buffer;
-        src.connect(ctx.destination);
-        const startAt = Math.max(ctx.currentTime + 0.02, this.scheduledUntil);
+        // تدرّج 12ms في الطرفين: يمنع النقرات وقطع الصوت بين المقاطع
+        const gain = ctx.createGain();
+        const startAt = Math.max(ctx.currentTime + 0.03, this.scheduledUntil);
+        const dur = buffer.duration;
+        const fade = Math.min(0.008, dur / 8);
+        try {
+          gain.gain.setValueAtTime(0.0001, startAt);
+          gain.gain.exponentialRampToValueAtTime(1, startAt + fade);
+          gain.gain.setValueAtTime(1, Math.max(startAt + fade, startAt + dur - fade));
+          gain.gain.exponentialRampToValueAtTime(0.0001, startAt + dur);
+        } catch { /* بيئة قديمة */ }
+        src.connect(gain);
+        gain.connect(ctx.destination);
         src.start(startAt);
-        this.scheduledUntil = startAt + buffer.duration;
+        this.scheduledUntil = startAt + dur;
         this.activeSources.push(src);
         src.onended = () => { this.activeSources = this.activeSources.filter((s) => s !== src); };
         return;
@@ -702,8 +876,13 @@ export class VoiceCallEngine {
       if (this.queue.some((q) => !q.played && !q.cancelled)) { this.kickPlayback(); return; }
       this.playing = false;
       this.agentSpeaking = false;
+      this.lastAgentSpeechEnd = Date.now();
       this.scheduledUntil = 0;
       if (this.session) this.setPhase(this.muted ? 'muted' : 'listening');
+      // نافذة صمت كاملة قبل إعادة فتح الميكروفون (ذيل الصوت + ارتداد الغرفة)
+      if (!this.muted && this.session && !this.ended) {
+        window.setTimeout(() => this.startListening(), ECHO_GUARD_MS + 60);
+      }
     }, remaining + 80);
   }
 
@@ -741,6 +920,12 @@ export class VoiceCallEngine {
     // AudioContext
     if (this.audioContext) { try { this.audioContext.close(); } catch { /* ok */ } this.audioContext = null; }
     this.analyser = null; this.freqData = null;
+    // التقاط PCM (مسار STT السحابي)
+    if (this.pcmCapture) { this.pcmCapture.dispose(); this.pcmCapture = null; }
+    this.sttMode = 'browser';
+    this.captureStartedAt = 0;
+    this.captureLastVoice = 0;
+    this.lastServerTick = 0;
     // MediaStream
     if (this.mediaStream) { for (const t of this.mediaStream.getAudioTracks()) t.stop(); this.mediaStream = null; }
     // Recognition
@@ -761,6 +946,9 @@ export class VoiceCallEngine {
     if (this.pendingAbort) { this.pendingAbort.abort('cleanup'); this.pendingAbort = null; }
     if (this.streamAbort) { this.streamAbort.abort('cleanup'); this.streamAbort = null; }
     this.rtSessionId = null;
+    this.lastAgentSpeechEnd = 0;
+    this.recentAgentText = '';
+    this.bargeStreak = 0;
     this.micLevelSmoothed = 0;
     this.opts.onLevel?.(0);
     this.opts.onDiagnostics?.(this.diagnostics);

@@ -420,9 +420,16 @@ describe('Deepgram STT البثي', () => {
   });
 
   test('بلا مفتاح: خطأ واضح بدل اتصال وهمي', async () => {
-    const stt = new DeepgramStreamingSTT({ apiKey: null, WebSocketImpl: FakeWebSocket });
+    // المفتاح يُقرأ في المُنشئ، فحذفه قبله وإلا بقي المفتاح الحقيقي في البيئة
+    // وعلّق الاختبار على مقبس وهمي لا يفتح أبدًا.
+    const saved = process.env.DEEPGRAM_API_KEY;
     delete process.env.DEEPGRAM_API_KEY;
-    await assert.rejects(() => stt.open(), /DEEPGRAM_API_KEY/);
+    try {
+      const stt = new DeepgramStreamingSTT({ apiKey: null, WebSocketImpl: FakeWebSocket });
+      await assert.rejects(() => stt.open(), /DEEPGRAM_API_KEY/);
+    } finally {
+      if (saved) process.env.DEEPGRAM_API_KEY = saved;
+    }
   });
 
   test('normalizeDeepgramMessage يتجاهل ما ليس نصاً', () => {

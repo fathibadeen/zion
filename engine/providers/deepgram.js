@@ -14,18 +14,42 @@
 export const DEEPGRAM_DEFAULT_MODEL = 'nova-3';
 export const DEEPGRAM_DEFAULT_LANGUAGE = 'ar-SA';
 
-export function buildDeepgramUrl({ model = DEEPGRAM_DEFAULT_MODEL, language = DEEPGRAM_DEFAULT_LANGUAGE, sampleRate = 16000, encoding = 'linear16', interimResults = true, utteranceEndMs = 1000 } = {}) {
+/** معدلات العينات التي يقبلها Deepgram للبث بـ linear16. */
+export const DEEPGRAM_SAMPLE_RATES = [8000, 16000, 22050, 24000, 32000, 44100, 48000];
+
+/** يقرّب معدل العينات لأقرب معدل مدعوم (Deepgram يرفض غيره). */
+export function normalizeSampleRate(rate) {
+  const value = Number(rate) || 48000;
+  if (DEEPGRAM_SAMPLE_RATES.includes(value)) return value;
+  return DEEPGRAM_SAMPLE_RATES.reduce((best, candidate) =>
+    Math.abs(candidate - value) < Math.abs(best - value) ? candidate : best
+  , 48000);
+}
+
+export function buildDeepgramUrl({
+  model = DEEPGRAM_DEFAULT_MODEL,
+  language = DEEPGRAM_DEFAULT_LANGUAGE,
+  sampleRate = 16000,
+  encoding = 'linear16',
+  interimResults = true,
+  utteranceEndMs = 1200,
+  endpointing = 400,
+  vadEvents = true,
+} = {}) {
   const params = new URLSearchParams({
     model,
     language,
     encoding,
-    sample_rate: String(sampleRate),
+    sample_rate: String(normalizeSampleRate(sampleRate)),
     channels: '1',
     interim_results: String(Boolean(interimResults)),
     smart_format: 'true',
     punctuate: 'true',
-    vad_events: 'true',
-    utterance_end_ms: String(utteranceEndMs),
+    vad_events: String(Boolean(vadEvents)),
+    // Deepgram يرفض utterance_end_ms ≤ 1000 برفض الاتصال (إغلاق 1006) —
+    // كان 1000 هنا فلا يعمل البث الحقيقي رغم نجاح المقبس الوهمي.
+    utterance_end_ms: String(Math.max(1001, Number(utteranceEndMs) || 1200)),
+    endpointing: String(endpointing),
   });
   return `wss://api.deepgram.com/v1/listen?${params.toString()}`;
 }
@@ -221,4 +245,88 @@ export class DeepgramStreamingSTT {
   }
 }
 
-export default { DeepgramStreamingSTT, normalizeDeepgramMessage, buildDeepgramUrl };
+/*
+ * DeepgramBatchSTT — تحويل مقطع واحد عبر REST بلا WAV ولا multipart.
+ * يُستخدم احتياطًا أول قبل Groq Whisper حين لا يمكن فتح بث (أو للعملاء
+ * القدامى الذين يرسلون مقطعًا بعد نهاية الكلام).
+ */
+export const DEEPGRAM_REST_URL = 'https://api.deepgram.com/v1/listen';
+
+export class DeepgramBatchSTT {
+  constructor({
+    apiKey = process.env.DEEPGRAM_API_KEY,
+    model = process.env.DEEPGRAM_MODEL || DEEPGRAM_DEFAULT_MODEL,
+    language = process.env.DEEPGRAM_LANGUAGE || 'ar',
+    baseUrl = DEEPGRAM_REST_URL,
+    fetchImpl = globalThis.fetch,
+  } = {}) {
+    this.apiKey = apiKey;
+    this.model_ = model;
+    this.language = language;
+    this.baseUrl = baseUrl;
+    this.fetchImpl = fetchImpl;
+  }
+  get name() { return 'deepgram'; }
+  get model() { return this.model_; }
+  get isConfigured() { return Boolean(this.apiKey) && typeof this.fetchImpl === 'function'; }
+
+  async transcribe(pcm, { sampleRate = 48000, language = this.language, timeoutMs = 8000 } = {}) {
+    if (!this.apiKey) throw new Error('Deepgram: مفتاح API مفقود');
+    const buffer = Buffer.isBuffer(pcm) ? pcm : Buffer.from(pcm);
+    const url = new URL(this.baseUrl);
+    url.searchParams.set('model', this.model_);
+    url.searchParams.set('language', language);
+    url.searchParams.set('encoding', 'linear16');
+    url.searchParams.set('sample_rate', String(normalizeSampleRate(sampleRate)));
+    url.searchParams.set('channels', '1');
+    url.searchParams.set('smart_format', 'true');
+    url.searchParams.set('punctuate', 'true');
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    try {
+      const res = await this.fetchImpl(url, {
+        method: 'POST',
+        headers: { Authorization: `Token ${this.apiKey}`, 'Content-Type': 'application/octet-stream' },
+        body: buffer,
+        signal: controller.signal,
+      });
+      if (!res.ok) {
+        const detail = String(await res.text()).replace(/\s+/g, ' ').slice(0, 160);
+        throw new Error(`Deepgram ${res.status}: ${detail || 'لا توجد تفاصيل'}`);
+      }
+      const data = await res.json();
+      const channel = data && data.results && data.results.channels && data.results.channels[0];
+      const alternative = channel && channel.alternatives && channel.alternatives[0];
+      return {
+        text: String((alternative && alternative.transcript) || '').trim(),
+        confidence: Number((alternative && alternative.confidence) || 0),
+        provider: 'deepgram',
+        model: this.model_,
+      };
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+}
+
+/** مزوّد دفعات من متغيّر البيئة، أو null إن لم يوجد مفتاح. */
+export function createDeepgramBatch(options = {}) {
+  const provider = new DeepgramBatchSTT(options);
+  return provider.isConfigured ? provider : null;
+}
+
+/** مزوّد بث من متغيّر البيئة، أو null إن لم يوجد مفتاح. */
+export function createDeepgramStreaming(options = {}) {
+  const provider = new DeepgramStreamingSTT(options);
+  return provider.isConfigured ? provider : null;
+}
+
+export default {
+  DeepgramStreamingSTT,
+  DeepgramBatchSTT,
+  createDeepgramStreaming,
+  createDeepgramBatch,
+  normalizeDeepgramMessage,
+  buildDeepgramUrl,
+  normalizeSampleRate,
+};

@@ -6,8 +6,15 @@
  * الجملة (≤200 حرف) عبر طابور صوت، مع منع تشغيل الردود القديمة بعد المقاطعة.
  */
 import { splitIntoSentences } from '../chunker.js';
+import { voiceCache, VoiceCache } from '../voice-cache.js';
+import { wavToPcm16 } from '../realtime/orpheus-pipeline.js';
+import { RateLimiter, sleep, parseRetryAfterHeader } from '../rate-limit.js';
 
 export const ORPHEUS_SA_MODEL = 'canopylabs/orpheus-arabic-saudi';
+/** حد Groq الصلب لكل طلب — لا يمكن تجاوزه مهما كان الطول المطلوب. */
+export const ORPHEUS_SA_MAX_CHARS = 200;
+/** معدل العينة الافتراضي للصوت الصادر (يُطلب من Groq مباشرة، فلا نعيد أخذ عينات). */
+export const ORPHEUS_SA_SAMPLE_RATE = 24000;
 export const DEFAULT_VOICE = 'abdullah';
 export const ORPHEUS_SA_VOICES = [
   { id: 'abdullah', label: 'عبدالله', gender: 'male', style: 'رسمي ومطمئن', is_default: true },
@@ -28,38 +35,154 @@ export class TTSProvider {
 }
 
 export class GroqOrpheusTTS extends TTSProvider {
-  constructor({ apiKey, model = ORPHEUS_SA_MODEL, voice = DEFAULT_VOICE, baseUrl = 'https://api.groq.com/openai/v1' } = {}) {
+  constructor({
+    apiKey,
+    model = ORPHEUS_SA_MODEL,
+    voice = DEFAULT_VOICE,
+    baseUrl = 'https://api.groq.com/openai/v1',
+    sampleRate = ORPHEUS_SA_SAMPLE_RATE,
+    speed = 1,
+    cache = voiceCache,
+    localCache = true,
+    maxConcurrent = Number(process.env.GROQ_TTS_MAX_CONCURRENT) || 2,
+  } = {}) {
     super();
     this.apiKey = apiKey;
     this.model_ = model;
     this.defaultVoice = voice;
     this.baseUrl = baseUrl;
+    this.sampleRate = Number(sampleRate) || ORPHEUS_SA_SAMPLE_RATE;
+    this.speed = Number(speed) > 0 ? Number(speed) : 1;
     this.cache = new Map();
+    this.sharedCache = cache;
+    // كاش الذاكرة المحلي: يُعطّل في القياس فقط (كي لا يخفي زمن المزود الحقيقي)
+    this.localCacheEnabled = localCache !== false;
+    // منظم الطلبات: حد Groq هو 100 طلب و1200 توكن في الدقيقة — التزامن الكبير يقتل المكالمة بـ429
+    this.limiter = new RateLimiter({ maxConcurrent });
   }
   get name() { return 'groq'; }
   get model() { return this.model_; }
+  /** Orpheus على Groq لا يقدّم بثاً — الواجهة صريحة كي يختار المنسّق الخط الصحيح. */
+  get supportsStreaming() { return false; }
+  get maxChars() { return ORPHEUS_SA_MAX_CHARS; }
 
-  async synthesize(text, { voice = this.defaultVoice } = {}) {
-    const sentence = splitIntoSentences(text, 200)[0] || String(text).slice(0, 200);
-    const cacheKey = `${voice}:${sentence}`;
-    if (this.cache.has(cacheKey)) return this.cache.get(cacheKey);
-    const res = await fetch(`${this.baseUrl}/audio/speech`, {
-      method: 'POST',
-      headers: { Authorization: `Bearer ${this.apiKey}`, 'Content-Type': 'application/json' },
-      body: JSON.stringify({ model: this.model_, voice, input: sentence, response_format: 'wav' }),
-    });
+  /**
+   * توليد صوت مقطع واحد (≤200 حرف).
+   * @returns {Promise<{audio: Buffer, format: string, mode: string}>}
+   */
+  async synthesize(text, { voice = this.defaultVoice, speed } = {}) {
+    const sentence = splitIntoSentences(text, ORPHEUS_SA_MAX_CHARS)[0] || String(text).slice(0, ORPHEUS_SA_MAX_CHARS);
+    const rate = Number(speed) > 0 ? Number(speed) : this.speed;
+    const localKey = `${voice}:${rate}:${this.sampleRate}:${sentence}`;
+    if (this.localCacheEnabled && this.cache.has(localKey)) return this.cache.get(localKey);
+
+    // الكاش الدائم: الترحيب والعبارات المتكررة تُشغَّل بلا أي طلب للمزود
+    const sharedKey = this.sharedCache
+      ? VoiceCache.key({ text: sentence, voice, speed: rate, model: this.model_, sampleRate: this.sampleRate })
+      : null;
+    const shared = sharedKey ? this.sharedCache.get(sharedKey) : null;
+    if (shared) {
+      const hit = { audio: shared, format: 'wav', mode: 'cache' };
+      this._remember(localKey, hit);
+      return hit;
+    }
+
+    const payload = {
+      model: this.model_,
+      voice,
+      input: sentence,
+      response_format: 'wav',
+      // نطلب العينة النهائية من المزود: يوفّر إعادة أخذ عينات ويسرّع فك الترميز
+      sample_rate: this.sampleRate,
+    };
+    if (rate !== 1) payload.speed = rate;
+    const res = await this._speech(payload);
     if (!res.ok) {
       const detail = (await res.text()).replace(/\s+/g, ' ').slice(0, 180);
       throw new Error(`Groq TTS ${res.status}: ${detail || 'لا توجد تفاصيل'}`);
     }
     const audio = Buffer.from(await res.arrayBuffer());
     const result = { audio, format: 'wav', mode: 'provider' };
-    if (this.cache.size < 500) this.cache.set(cacheKey, result);
+    if (sharedKey && this.sharedCache) this.sharedCache.set(sharedKey, audio);
+    this._remember(localKey, result);
     return result;
   }
 
+  /**
+   * نفس التوليد مع PCM16 جاهز للتسليم (بلا فك WAV في المتصفح).
+   * @returns {Promise<{audio: Buffer, pcm: Buffer, sample_rate: number, format: string, mode: string}>}
+   */
+  async synthesizePcm(text, opts = {}) {
+    const result = await this.synthesize(text, opts);
+    if (!result || !result.audio) return result || {};
+    const { pcm, sampleRate } = wavToPcm16(result.audio, this.sampleRate);
+    return { ...result, pcm, sample_rate: sampleRate };
+  }
+
+  /**
+   * إرسال طلب صوت داخل منظم المعدل، مع إعادة محاولة واحدة عند 429.
+   * لا نرمي الخطأ للمتصل قبل أن نستنفد فرصة الانتظار القصيرة.
+   */
+  async _speech(payload, attempt = 0) {
+    const res = await this.limiter.run(() => fetch(`${this.baseUrl}/audio/speech`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${this.apiKey}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    }));
+    if (res.status === 429 && attempt < 2) {
+      this.limiter.rejected += 1;
+      const retryAfter = res.headers.get('retry-after');
+      const resetTokens = res.headers.get('x-ratelimit-reset-tokens');
+      const waitMs = Math.min(5000, parseRetryAfterHeader(retryAfter, 0) || parseRetryAfterHeader(resetTokens, 700));
+      await sleep(waitMs || 700);
+      return this._speech(payload, attempt + 1);
+    }
+    return res;
+  }
+
+  /**
+   * تسخين الاتصال والمزوّد قبل أول دورة حقيقية بتوليد واحد قصير جداً.
+   * يُستدعى عند بدء المكالمة (fire-and-forget): يقصّر أول صوت 0.8–1.5s
+   * لأن أول طلب بارد يدفع TLS + تهيئة النموذج، وليس زمن التوليد نفسه.
+   */
+  async warm() {
+    if (!this.apiKey) return { ok: false, reason: 'missing-key' };
+    const started = Date.now();
+    try {
+      const res = await this._speech({
+        model: this.model_,
+        voice: this.defaultVoice,
+        input: 'أهلاً',
+        response_format: 'wav',
+        sample_rate: this.sampleRate,
+      });
+      await res.arrayBuffer();
+      if (res.ok) this.warmedAt = Date.now();
+      return { ok: res.ok, ms: Date.now() - started, status: res.status };
+    } catch (error) {
+      return { ok: false, ms: Date.now() - started, error: String((error && error.message) || error).slice(0, 120) };
+    }
+  }
+
+  _remember(key, result) {
+    if (!this.localCacheEnabled) return;
+    if (this.cache.size >= 500) {
+      const oldest = this.cache.keys().next().value;
+      if (oldest) this.cache.delete(oldest);
+    }
+    this.cache.set(key, result);
+  }
+
   async health() {
-    return { provider: this.name, model: this.model_, voices: this.voices.length, status: this.apiKey ? 'ready' : 'missing-key' };
+    return {
+      provider: this.name,
+      model: this.model_,
+      voices: this.voices.length,
+      status: this.apiKey ? 'ready' : 'missing-key',
+      supports_streaming: this.supportsStreaming,
+      sample_rate: this.sampleRate,
+      speed: this.speed,
+    };
   }
 }
 
@@ -86,4 +209,14 @@ export function getTTSProvider(settings = {}) {
 }
 
 export { splitIntoSentences };
-export default { TTSProvider, GroqOrpheusTTS, PreviewTTS, getTTSProvider, ORPHEUS_SA_VOICES, ORPHEUS_SA_MODEL, DEFAULT_VOICE };
+export default {
+  TTSProvider,
+  GroqOrpheusTTS,
+  PreviewTTS,
+  getTTSProvider,
+  ORPHEUS_SA_VOICES,
+  ORPHEUS_SA_MODEL,
+  ORPHEUS_SA_MAX_CHARS,
+  ORPHEUS_SA_SAMPLE_RATE,
+  DEFAULT_VOICE,
+};

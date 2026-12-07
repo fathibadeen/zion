@@ -10,6 +10,7 @@ import { loadKnowledge } from '../../engine/knowledge.js';
 import { buildSystemPrompt } from '../../engine/conversation.js';
 import { CallSession } from '../../engine/session.js';
 import { realtimeRegistry } from '../../engine/realtime/session.js';
+import { warmTtsProvider } from '../../engine/voice-warmup.js';
 
 export default withApi(async (req, res) => {
   if (req.method !== 'POST') return res.status(405).json({ error: 'استخدم POST لبدء جلسة' });
@@ -55,6 +56,8 @@ export default withApi(async (req, res) => {
 
   const greeting = (agent.greeting || 'هلا وغلا فيك، كيف أقدر خدمك؟').trim();
   const chunks = splitIntoSentences(greeting, 200);
+  // تسخين مزود الصوت بالتوازي مع كتابة الجلسة — يقصّر أول صوت بمقدار التهيئة الباردة
+  void warmTtsProvider(agent.voice_id);
 
   // جهّز جلسة المحرك الآن (بالتوازي مع كتابة الترحيب) — أول دورة لا تنتظر تحميلها
   const rt = realtimeRegistry.open({ organizationId, conversationId: call.id, agentId: agent.id, channel: 'browser' });
@@ -70,43 +73,51 @@ export default withApi(async (req, res) => {
     { event_type: 'tts.queued', payload: { voice: agent.voice_id, sentences: chunks.length, generation_id: 1, note: 'تشغيل على مستوى الجملة' } },
     { event_type: 'playback.started', payload: { generation_id: 1, sentence: chunks[0] || greeting, index: 0 } },
   ];
-  await supabase.from('call_events').insert(events.map((e, i) => ({
-    call_id: call.id,
-    organization_id: organizationId,
-    event_type: e.event_type,
-    sequence: i + 1,
-    payload: e.payload,
-  })));
-
-  await supabase.from('transcripts').insert({
-    call_id: call.id,
-    organization_id: organizationId,
-    speaker: 'agent',
-    content: greeting,
-    starts_at: 0,
-  });
-  await supabase.from('usage_records').insert({
-    organization_id: organizationId,
-    call_id: call.id,
-    agent_id: agent.id,
-    provider: 'groq-preview',
-    usage_type: 'tts_characters',
-    quantity: greeting.length,
-    unit: 'character',
-    estimated_cost: Number((greeting.length * COST_RATES.tts_per_character).toFixed(6)),
-  });
-
-  const [engineStatus] = await Promise.all([
+  const logStart = (p) => p.then((r) => { if (r && r.error) console.error('[engine:session] start logging:', r.error.message); }, (e) => console.error('[engine:session] start logging:', e.message));
+  // الكتابات الثلاث وحالة المحرك وتحميل الجلسة كلها مستقلة: جولة واحدة متوازية
+  // بدل ست رحلات متتالية، فلا يتأخر أول صوت بسبب سجلات لا يحتاجها التوليد.
+  const [greetingRow, engineStatus, , , loaded] = await Promise.all([
+    supabase.from('transcripts').insert({
+      call_id: call.id,
+      organization_id: organizationId,
+      speaker: 'agent',
+      content: greeting,
+      starts_at: 0,
+    }).select('id').single(),
     resolveEngineStatus(),
+    logStart(supabase.from('call_events').insert(events.map((e, i) => ({
+      call_id: call.id,
+      organization_id: organizationId,
+      event_type: e.event_type,
+      sequence: i + 1,
+      payload: e.payload,
+    })))),
+    logStart(supabase.from('usage_records').insert({
+      organization_id: organizationId,
+      call_id: call.id,
+      agent_id: agent.id,
+      provider: 'groq-preview',
+      usage_type: 'tts_characters',
+      quantity: greeting.length,
+      unit: 'character',
+      estimated_cost: Number((greeting.length * COST_RATES.tts_per_character).toFixed(6)),
+    })),
     sessionPrep,
-    audit(organizationId, authUser, 'engine.test_session_started', 'call', call.id, { agent: agent.name }),
   ]);
+  void audit(organizationId, authUser, 'engine.test_session_started', 'call', call.id, { agent: agent.name });
+  const greetingTranscriptId = (greetingRow && greetingRow.data && greetingRow.data.id) || null;
+  // معرّف صف الترحيب يُسلَّم للجلسة المحمّلة: أول دورة لا تستعلم عن آخر نص للوكيل
+  if (loaded && greetingTranscriptId) {
+    loaded.lastAgentTranscriptId = greetingTranscriptId;
+    loaded.lastAgentTranscriptContent = greeting;
+  }
   realtimeRegistry.sweep();
   return res.status(201).json({
     call_id: call.id,
     realtime_session_id: rt.sessionId,
     session_id: sessionId,
     greeting,
+    greeting_transcript_id: greetingTranscriptId,
     chunks,
     generation_id: 1,
     agent: { id: agent.id, name: agent.name, voice_id: agent.voice_id, dialect: agent.dialect, personality: agent.personality },
