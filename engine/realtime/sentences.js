@@ -39,10 +39,13 @@ export class SentenceAssembler {
    * firstMinChars: حد أدنى أقصر للمقطع **الأول** فقط — يسمح بنطق مقدمة قصيرة
    * («أبشر»، «ولا يهمك») قبل اكتمال بقية الرد، فيتقدّم أول صوت مئات الأجزاء من الثانية.
    */
-  constructor({ maxChars = 180, minChars = 12, firstMinChars, firstMaxChars } = {}) {
+  constructor({ maxChars = 180, minChars = 12, firstMinChars, firstMaxChars, mergeFirstUnder = 0 } = {}) {
     this.maxChars = maxChars;
     this.minChars = minChars;
     this.firstMinChars = Number.isFinite(firstMinChars) ? Math.max(1, firstMinChars) : minChars;
+    // دمج المقطع الأول إن كان أقصر من هذا الحد مع ما بعده: «أبشر.» وحدها
+    // تُسمع كأنها الرد كامل. الدمج يجعل أول مقطع جملة كاملة. الافتراضي 0 = بلا دمج.
+    this.mergeFirstUnder = Number.isFinite(mergeFirstUnder) && mergeFirstUnder > 0 ? Math.floor(mergeFirstUnder) : 0;
     // سقف طول المقطع الأول: جملة طويلة بلا فاصلة كانت تؤجّل أول صوت حتى
     // اكتمال 180 حرفاً + توليدها. قصّها عند أول كلمة بعد 56 حرفاً يُسمع الوكيل
     // أسرع بلا أن يُقطع في منتصف كلمة، وبقيّة الجملة تكمل في المقطع التالي.
@@ -87,6 +90,11 @@ export class SentenceAssembler {
       const piece = trimSegment(this.buffer.slice(0, boundary + 1));
       const rest = this.buffer.slice(boundary + 1);
       const minAllowed = this.index === 0 ? this.firstMinChars : this.minChars;
+      if (this.index === 0 && this.mergeFirstUnder && piece.length < this.mergeFirstUnder && rest.trim()) {
+        // مقدمة قصيرة («أبشر.») — نمتد لحد الجملة التالي كي يُسمع الرد كاملاً
+        searchFrom = boundary + 1;
+        continue;
+      }
       if (piece.length >= minAllowed && piece.length <= this.maxChars) {
         this.buffer = rest;
         if (piece) ready.push({ index: this.index++, text: piece });

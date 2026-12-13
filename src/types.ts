@@ -119,6 +119,17 @@ export interface UsageRow {
   created_at: string;
 }
 
+export interface CallInsights {
+  window_days: number;
+  turns: number;
+  first_audio_ms: number | null;
+  first_token_ms: number | null;
+  empty_replies: number;
+  bookings: number;
+  callbacks: number;
+  low_confidence: number;
+}
+
 export interface CallDetail {
   call: CallRow;
   agent: { id: string; name: string; voice_id: string; dialect: string; personality: string } | null;

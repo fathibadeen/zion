@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from 'react';
 import { useSearchParams } from 'react-router-dom';
-import { Filter, PhoneCall, RotateCcw, Search } from 'lucide-react';
+import { AlertTriangle, CalendarCheck, Filter, Gauge, PhoneCall, RotateCcw, Search, Timer } from 'lucide-react';
 import { useOrg } from '../contexts/OrgContext';
 import { useAgents, useCalls } from '../hooks/queries';
 import { Button, Card, Input, Select, Skeleton } from '../components/ui';
@@ -45,6 +45,51 @@ export default function Calls() {
         title="سجل المكالمات"
         description="كل مكالمة مع تفريغها النصي وأحداث المحرك والتسجيل والاستهلاك."
       />
+
+      {/* مؤشرات جودة المكالمة — آخر 7 أيام */}
+      {data?.insights && (
+        <div className="mb-4 grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+          {[
+            {
+              label: 'زمن أول صوت',
+              value: data.insights.first_audio_ms != null ? `${(data.insights.first_audio_ms / 1000).toFixed(1)} ث` : '—',
+              hint: `متوسط ${fmtNum(data.insights.turns)} دور`,
+              icon: <Timer className="h-4 w-4" />,
+              tone: 'text-brand-300',
+            },
+            {
+              label: 'زمن أول رمز من النموذج',
+              value: data.insights.first_token_ms != null ? `${(data.insights.first_token_ms / 1000).toFixed(1)} ث` : '—',
+              hint: 'آخر 7 أيام',
+              icon: <Gauge className="h-4 w-4" />,
+              tone: 'text-glow-300',
+            },
+            {
+              label: 'حجوزات مسجلة',
+              value: fmtNum(data.insights.bookings),
+              hint: `${fmtNum(data.insights.callbacks)} طلب تواصل`,
+              icon: <CalendarCheck className="h-4 w-4" />,
+              tone: 'text-brand-300',
+            },
+            {
+              label: 'ردود فارغة',
+              value: fmtNum(data.insights.empty_replies),
+              hint: `${fmtNum(data.insights.low_confidence)} نص غير واضح`,
+              icon: <AlertTriangle className="h-4 w-4" />,
+              tone: data.insights.empty_replies > 0 ? 'text-amber-300' : 'text-text-muted',
+            },
+          ].map((item) => (
+            <Card key={item.label} className="p-4">
+              <div className="flex items-center justify-between">
+                <p className="text-[11px] text-text-secondary">{item.label}</p>
+                <span className={item.tone}>{item.icon}</span>
+              </div>
+              <p className="mt-1.5 font-mono text-[20px] font-semibold text-text-main">{item.value}</p>
+              <p className="mt-0.5 text-[10.5px] text-text-muted">{item.hint}</p>
+            </Card>
+          ))}
+        </div>
+      )}
 
       {/* Filters */}
       <Card className="mb-4 p-4">
@@ -141,7 +186,9 @@ export default function Calls() {
                     <td className="px-3 py-3 text-center"><OutcomeBadge outcome={call.outcome} /></td>
                     <td className="px-3 py-3 text-center font-mono text-[12px] text-text-muted">{call.turn_count ?? '—'}</td>
                     <td className="px-3 py-3 text-center font-mono text-[12px] text-text-muted">{call.barge_in_count || 0}</td>
-                    <td className="px-4 py-3 text-center text-[11px] text-text-secondary">{call.source === 'browser_test' ? 'اختبار متصفح' : 'SIP'}</td>
+                    <td className="px-4 py-3 text-center text-[11px] text-text-secondary">
+                      {call.source === 'browser_test' ? 'اختبار متصفح' : call.source === 'website_widget' ? 'ويدجت الموقع' : 'SIP'}
+                    </td>
                   </tr>
                 ))}
               </tbody>

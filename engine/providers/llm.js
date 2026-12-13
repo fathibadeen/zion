@@ -125,6 +125,7 @@ export class GroqLLMAdapter extends LLMProvider {
         model: this.model_,
         messages,
         temperature: input.agent && input.agent.temperature != null ? Number(input.agent.temperature) : 0.4,
+        maxTokens: 420,
         signal,
         tools: input.tools,
         onToolCall: input.onToolCall,
@@ -155,7 +156,9 @@ export class GroqLLMAdapter extends LLMProvider {
     try {
       const messages = [{ role: 'system', content: input.systemPrompt },
         ...input.messages.map((m) => ({ role: m.role === 'caller' ? 'user' : 'assistant', content: m.content }))];
-      const reply = await this._chat(messages, { temperature: input.agent && input.agent.temperature != null ? Number(input.agent.temperature) : 0.4, signal });
+      // 420 توكن: بعض النماذج تستهلك ميزانية الرموز في التفكير وتُرجع نصاً فارغاً
+      // عند 220 — فيسمع المتصل صمتاً بدل رد.
+      const reply = await this._chat(messages, { temperature: input.agent && input.agent.temperature != null ? Number(input.agent.temperature) : 0.4, maxTokens: 420, signal });
       return reply.trim();
     } catch (err) {
       // تسجيل الخطأ بوضوح بدل الكتم — الواجهة تعرضه بدل الإيحاء بأن الاتصال حقيقي

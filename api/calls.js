@@ -1,5 +1,47 @@
 import { withApi, requireUser, requireMembership, getOrgId, ApiError } from '../engine/api-helpers.js';
 import supabase from './db-client.js';
+import { sweepStaleCalls } from '../engine/livekit-room.js';
+
+const INSIGHT_EVENTS = ['metrics.voice_turn', 'response.empty', 'booking.saved', 'callback.saved', 'stt.low_confidence'];
+
+/** متوسطات آخر 7 أيام: زمن أول صوت/أول رمز، الردود الفارغة، الحجوزات، طلبات التواصل. */
+async function buildInsights(organizationId) {
+  const since = new Date(Date.now() - 7 * 24 * 60 * 60 * 1000).toISOString();
+  const { data: events } = await supabase
+    .from('call_events')
+    .select('event_type, payload')
+    .eq('organization_id', organizationId)
+    .gte('created_at', since)
+    .in('event_type', INSIGHT_EVENTS)
+    .limit(4000);
+  const firstAudio = [];
+  const firstToken = [];
+  let emptyReplies = 0;
+  let bookings = 0;
+  let callbacks = 0;
+  let lowConfidence = 0;
+  for (const ev of events || []) {
+    if (ev.event_type === 'metrics.voice_turn') {
+      const p = ev.payload || {};
+      if (Number.isFinite(p.first_audio_ms)) firstAudio.push(p.first_audio_ms);
+      if (Number.isFinite(p.first_token_ms)) firstToken.push(p.first_token_ms);
+    } else if (ev.event_type === 'response.empty') emptyReplies += 1;
+    else if (ev.event_type === 'booking.saved') bookings += 1;
+    else if (ev.event_type === 'callback.saved') callbacks += 1;
+    else if (ev.event_type === 'stt.low_confidence') lowConfidence += 1;
+  }
+  const avg = (arr) => (arr.length ? Math.round(arr.reduce((a, b) => a + b, 0) / arr.length) : null);
+  return {
+    window_days: 7,
+    turns: firstAudio.length,
+    first_audio_ms: avg(firstAudio),
+    first_token_ms: avg(firstToken),
+    empty_replies: emptyReplies,
+    bookings,
+    callbacks,
+    low_confidence: lowConfidence,
+  };
+}
 
 export default withApi(async (req, res) => {
   const authUser = await requireUser(req);
@@ -38,6 +80,8 @@ export default withApi(async (req, res) => {
 
   if (req.method === 'GET') {
     await requireMembership(authUser, organizationId);
+    // أغلق أي مكالمة «نشطة» انتهت فعلياً (انقطاع/إعادة تشغيل) قبل عرض القائمة
+    await sweepStaleCalls({ organizationId });
     const page = Math.max(1, parseInt(q.page || '1', 10));
     const limit = Math.min(50, Math.max(5, parseInt(q.limit || '20', 10)));
     let query = supabase
@@ -63,11 +107,13 @@ export default withApi(async (req, res) => {
     const agentMap = {};
     for (const a of agents || []) agentMap[a.id] = a;
 
+    const insights = await buildInsights(organizationId);
     return res.status(200).json({
       calls: (data || []).map((c) => ({ ...c, agent_name: c.agent_id && agentMap[c.agent_id] ? agentMap[c.agent_id].name : 'غير معيّن' })),
       total: count || 0,
       page,
       limit,
+      insights,
     });
   }
 

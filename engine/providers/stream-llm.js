@@ -25,7 +25,7 @@ export async function* streamGroqChat({
   model,
   messages,
   temperature = 0.4,
-  maxTokens = 220,
+  maxTokens = 420,
   tools,
   signal,
   fetchImpl = globalThis.fetch,

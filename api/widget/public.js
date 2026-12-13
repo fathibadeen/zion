@@ -15,6 +15,8 @@ import { ORPHEUS_SA_VOICES, DEFAULT_VOICE } from '../../engine/providers/tts.js'
 import { getPlatformProvider } from '../../engine/providers/platform-providers.js';
 import { transcribeUtterance, handleLiveSttAction, liveSttAvailable } from '../../engine/stt-live.js';
 import { warmTtsProvider } from '../../engine/voice-warmup.js';
+import { AccessToken } from 'livekit-server-sdk';
+import { startAgent, stopAgent, sendAgentText, livekitConfig } from '../../engine/livekit-room.js';
 
 function cors(res, origin) {
   res.setHeader('Access-Control-Allow-Origin', origin || '*');
@@ -102,6 +104,77 @@ export default async function handler(req, res) {
 
     const body = req.body || {};
     const action = body.action;
+
+    /*
+     * مكالمة الويدجت عبر LiveKit WebRTC — المسار الافتراضي الآن.
+     * الخادم يصدر رمز الغرفة ويشغّل الوكيل الصوتي (نفس محرك STT/LLM/TTS)،
+     * والمتصفح يبث الميكروفون مباشرة. الرمز لا يكشف أي مفتاح.
+     */
+    if (action === 'livekit') {
+      const { data: agent } = channel.assigned_agent_id
+        ? await supabase.from('agents').select('*').eq('id', channel.assigned_agent_id).maybeSingle()
+        : { data: null };
+      if (!agent || agent.status !== 'published') {
+        return res.status(409).json({ error: 'لا يوجد وكيل منشور مرتبط بالويدجت — اطلب من الشركة نشر وكيل وربطه' });
+      }
+      const cfg = livekitConfig();
+      if (!cfg) return res.status(503).json({ error: 'الخدمة الصوتية المباشرة غير مهيّأة حالياً' });
+      const visitor = String(body.visitor || 'guest').slice(0, 16).replace(/[^\w-]/g, '') || 'guest';
+      const identity = `visitor-${visitor}-${Math.random().toString(36).slice(2, 8)}`;
+      const roomName = `widget-${orgId}-${String(agent.id).slice(0, 8)}-${Math.random().toString(36).slice(2, 8)}`;
+      const at = new AccessToken(cfg.apiKey, cfg.apiSecret, { identity, name: 'زائر الموقع', ttl: '2h' });
+      at.addGrant({ room: roomName, roomJoin: true, canPublish: true, canSubscribe: true, canPublishData: true });
+      const jwt = await at.toJwt();
+      const started = await startAgent({
+        roomName,
+        agentId: agent.id,
+        organizationId: orgId,
+        identity,
+        source: 'website_widget',
+        log: true,
+      });
+      return res.status(201).json({
+        ok: true,
+        url: cfg.url,
+        token: jwt,
+        room_name: roomName,
+        call_id: started.callId || null,
+        greeting: String(agent.greeting || '').trim(),
+        agent: { name: agent.name, voice_id: agent.voice_id, dialect: agent.dialect },
+      });
+    }
+
+    if (action === 'livekit_stop') {
+      const roomName = String(body.room_name || '');
+      if (!roomName.startsWith(`widget-${orgId}-`)) return res.status(403).json({ error: 'غرفة غير مصرّح بها' });
+      const result = await stopAgent(roomName);
+      return res.status(200).json({ ok: true, ...result });
+    }
+
+    /* نص مكتوب من زائر الموقع — يُعالج في الوكيل الصوتي نفسه */
+    if (action === 'livekit_text') {
+      const roomName = String(body.room_name || '');
+      if (!roomName.startsWith(`widget-${orgId}-`)) return res.status(403).json({ error: 'غرفة غير مصرّح بها' });
+      const text = String(body.text || '').trim().slice(0, 800);
+      if (!text) return res.status(400).json({ error: 'لا يوجد نص' });
+      const ok = sendAgentText(roomName, text);
+      return res.status(ok ? 200 : 404).json({ ok, error: ok ? undefined : 'المكالمة غير نشطة' });
+    }
+
+    /* نصوص المحادثة (للترجمة المكتوبة في الويدجت) — مقصورة على مكالمات نفس الشركة */
+    if (action === 'livekit_transcripts') {
+      const callId = String(body.call_id || '').trim();
+      if (!callId) return res.status(400).json({ error: 'call_id مطلوب' });
+      const { data: call } = await supabase.from('calls').select('id').eq('id', callId).eq('organization_id', orgId).maybeSingle();
+      if (!call) return res.status(404).json({ error: 'المكالمة غير موجودة' });
+      const { data: rows } = await supabase
+        .from('transcripts')
+        .select('id, speaker, content, created_at')
+        .eq('call_id', callId)
+        .order('created_at', { ascending: true })
+        .limit(200);
+      return res.status(200).json({ ok: true, transcripts: rows || [] });
+    }
 
     /*
      * بث STT حي (Deepgram Nova-3) — يُقلّل زمن «توقّف الكلام → النص» إلى

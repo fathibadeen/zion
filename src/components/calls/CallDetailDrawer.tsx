@@ -56,6 +56,53 @@ export default function CallDetailDrawer({ callId, onClose }: { callId: string |
               <div className="space-y-3 p-5">{Array.from({ length: 6 }).map((_, i) => <Skeleton key={i} className="h-14" />)}</div>
             ) : (
               <>
+                {/* ملخص جودة المكالمة — من أحداث المحرك */}
+                <div className="border-b border-line/70 px-5 py-3">
+                  {(() => {
+                    const booking = data.events.find((e) => e.event_type === 'booking.saved');
+                    const callback = data.events.find((e) => e.event_type === 'callback.saved');
+                    const emptyReplies = data.events.filter((e) => e.event_type === 'response.empty').length;
+                    const lowConfidence = data.events.filter((e) => e.event_type === 'stt.low_confidence').length;
+                    const bookingPayload = (booking?.payload || {}) as Record<string, unknown>;
+                    const callbackPayload = (callback?.payload || {}) as Record<string, unknown>;
+                    const causeLabels: Record<string, string> = {
+                      livekit_disconnected: 'انقطاع المتصل',
+                      agent_failed: 'فشل الوكيل',
+                      caller: 'أنهى المتصل',
+                      website_widget: 'أُنهيت من الويدجت',
+                      stale_no_participant: 'مغلقة تلقائياً',
+                    };
+                    const cause = data.call.hangup_cause ? (causeLabels[data.call.hangup_cause] || data.call.hangup_cause) : '—';
+                    return (
+                      <div className="grid grid-cols-2 gap-2 text-[11px] sm:grid-cols-4">
+                        {[
+                          { label: 'سبب الإنهاء', value: cause, tone: 'text-text-main' },
+                          { label: 'ردود فارغة', value: String(emptyReplies), tone: emptyReplies ? 'text-amber-300' : 'text-text-main' },
+                          {
+                            label: 'حجز مسجل',
+                            value: bookingPayload.code ? String(bookingPayload.code) : '—',
+                            tone: bookingPayload.code ? 'text-brand-300' : 'text-text-muted',
+                          },
+                          {
+                            label: 'طلب تواصل',
+                            value: callbackPayload.phone ? String(callbackPayload.phone) : '—',
+                            tone: callbackPayload.phone ? 'text-glow-300' : 'text-text-muted',
+                          },
+                        ].map((item) => (
+                          <div key={item.label} className="rounded-lg border border-line/60 bg-ink-850/50 px-2.5 py-2">
+                            <p className="text-[10px] text-text-secondary">{item.label}</p>
+                            <p className={`mt-0.5 font-mono text-[12px] ${item.tone}`} dir="auto">{item.value}</p>
+                          </div>
+                        ))}
+                        {lowConfidence > 0 && (
+                          <p className="col-span-2 text-[10.5px] text-amber-300/80 sm:col-span-4">
+                            {lowConfidence} مرة لم يُسمع كلام المتصل بوضوح وطُلب التكرار.
+                          </p>
+                        )}
+                      </div>
+                    );
+                  })()}
+                </div>
                 <div className="border-b border-line/70 px-5 py-3">
                   <Tabs<DrawerTab>
                     tabs={[
@@ -213,7 +260,8 @@ export default function CallDetailDrawer({ callId, onClose }: { callId: string |
                 </div>
 
                 <div className="border-t border-line/70 px-5 py-3 text-[10.5px] text-text-secondary">
-                  معرّف الجلسة: <span className="font-mono" dir="ltr">{shortId(data.call.session_id)}</span> · المصدر: {data.call.source === 'browser_test' ? 'اختبار متصفح' : 'SIP'} · النتيجة: <OutcomeBadge outcome={data.call.outcome} />
+                  معرّف الجلسة: <span className="font-mono" dir="ltr">{shortId(data.call.session_id)}</span> · المصدر:{' '}
+                  {data.call.source === 'browser_test' ? 'اختبار متصفح' : data.call.source === 'website_widget' ? 'ويدجت الموقع' : 'SIP'} · النتيجة: <OutcomeBadge outcome={data.call.outcome} />
                 </div>
               </>
             )}

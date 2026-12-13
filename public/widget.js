@@ -40,6 +40,8 @@
     // تعرّف الكلام: متصفح (Web Speech) أو خادم (Deepgram متدفق ثم Groq Whisper)
     sttMode: 'browser', _capture: null, _captureLastVoice: 0,
     sttAvailable: false, sttStreaming: false, _sttStream: null,
+    // مكالمة LiveKit WebRTC (المسار الافتراضي): الغرفة نفسها تنقل الصوت
+    live: false, liveRoom: null, lkRoom: null, lkAudio: [],
   };
 
   /* نافذة صمت بعد نطق الوكيل قبل إعادة فتح الميكروفون — تمنع تفسير ذيل صوته
@@ -1156,8 +1158,10 @@
     });
   }
 
-  /* ================= بدء المكالمة (مرة واحدة فقط) ================= */
-  function startCall() {
+  /* ================= المسار القديم (معطّل) =================
+     محرك الأدوار عبر HTTP/STT في المتصفح. استُبدل بمكالمة LiveKit WebRTC
+     أدناه — يبقى الكود للرجوع إليه فقط ولا يُستدعى. */
+  function startCallLegacy() {
     if (state.callId || state.busy) return; // منع الجلسات المزدوجة
     // متصفح بلا Web Speech (مثل Firefox) → تعرّف حقيقي على الخادم من البداية
     if (!(window.SpeechRecognition || window.webkitSpeechRecognition)) state.sttMode = 'server';
@@ -1234,8 +1238,8 @@
       });
   }
 
-  /* ================= إنهاء المكالمة ================= */
-  function endCall() {
+  /* ================= إنهاء المكالمة (المسار القديم) ================= */
+  function endCallLegacy() {
     var id = state.callId;
     cleanup();
     resetUI();
@@ -1247,6 +1251,8 @@
     el.call.classList.remove('on');
     el.ctrl.style.display = 'flex'; // شريط التحكم دائماً مرئي (الحقل النصي + زر البدء)
     el.start.style.display = 'flex';
+    el.input.style.display = '';
+    el.mic.style.display = '';
     el.timer.textContent = '00:00';
     el.typing.classList.remove('on');
     el.wave.classList.remove('on');
@@ -1256,26 +1262,213 @@
     el.sub.textContent = 'جاهز للخدمة';
   }
 
+  /* ================= مكالمة LiveKit WebRTC (المسار الافتراضي) =================
+     المتصفح ينشر الميكروفون إلى غرفة LiveKit، والوكيل على الخادم يسمع ويتكلم
+     داخل الغرفة نفسها. لا دورات HTTP ولا تعرّف كلام في المتصفح. */
+  function loadLiveKitSdk() {
+    return new Promise(function (resolve, reject) {
+      if (window.LivekitClient) return resolve(window.LivekitClient);
+      var s = document.createElement('script');
+      s.src = BASE + '/livekit-client.umd.js';
+      s.onload = function () {
+        if (window.LivekitClient) resolve(window.LivekitClient);
+        else reject(new Error('تعذر تحميل مكوّن الصوت المباشر'));
+      };
+      s.onerror = function () { reject(new Error('تعذر تحميل مكوّن الصوت المباشر')); };
+      document.head.appendChild(s);
+    });
+  }
+
+  /* إغلاق الغرفة وإيقاف الوكيل على الخادم */
+  function liveStop(silent) {
+    var roomName = state.liveRoom;
+    var room = state.lkRoom;
+    state.live = false;
+    state.liveRoom = null;
+    state.lkRoom = null;
+    state.busy = false;
+    state.agentSpeaking = false;
+    state._agentAudioStart = 0;
+    state.liveCallId = null;
+    stopTranscriptPolling();
+    if (room) { try { room.disconnect(); } catch (e) {} }
+    (state.lkAudio || []).forEach(function (node) { try { node.remove(); } catch (e) {} });
+    state.lkAudio = [];
+    stopTimer();
+    player.stop();
+    if (!silent && roomName) {
+      api('/api/widget/public', { token: token, action: 'livekit_stop', room_name: roomName }).catch(function () {});
+    }
+  }
+
+  /* عرض نص المحادثة مرة واحدة (قناة البيانات الفورية + سجل المكالمة) */
+  function pushTranscript(speaker, text, key) {
+    var content = String(text || '').trim();
+    if (!content) return;
+    var k = key || (speaker + '|' + content);
+    state._trSeen = state._trSeen || {};
+    if (state._trSeen[k]) return;
+    state._trSeen[k] = 1;
+    msg(speaker === 'agent' ? 'agent' : 'user', content);
+  }
+
+  /* نص المحادثة يصل من الوكيل عبر قناة بيانات LiveKit */
+  function handleLiveData(payload) {
+    try {
+      var text = new TextDecoder().decode(payload);
+      var data = JSON.parse(text);
+      if (!data || data.type !== 'transcript' || !data.text) return;
+      pushTranscript(data.speaker, data.text);
+    } catch (e) { /* ليست رسالة نصية */ }
+  }
+
+  /* نصوص المحادثة تُقرأ من سجل المكالمة كل 2.5s (يعمل مع الصوت والمكتوب) */
+  function startTranscriptPolling(callId) {
+    stopTranscriptPolling();
+    if (!callId) return;
+    state._trTimer = setInterval(function () {
+      if (!state.live) return;
+      api('/api/widget/public', { token: token, action: 'livekit_transcripts', call_id: callId })
+        .then(function (res) {
+          if (!res || !res.transcripts) return;
+          res.transcripts.forEach(function (t) {
+            if (!t || !t.id) return;
+            // مفتاح النص نفسه (لا المعرّف) حتى لا يتكرر مع قناة البيانات
+            pushTranscript(t.speaker, t.content);
+          });
+        })
+        .catch(function () {});
+    }, 2500);
+  }
+
+  function stopTranscriptPolling() {
+    if (state._trTimer) { clearInterval(state._trTimer); state._trTimer = null; }
+  }
+
+  function joinRoom(LK, res) {
+    var room = new LK.Room({ adaptiveStream: true, dynacast: true });
+    state.lkRoom = room;
+    state.lkAudio = [];
+    room.on(LK.RoomEvent.TrackSubscribed, function (track) {
+      if (track.kind !== LK.Track.Kind.Audio) return;
+      var node = track.attach();
+      node.autoplay = true;
+      node.setAttribute('playsinline', '');
+      document.body.appendChild(node);
+      state.lkAudio.push(node);
+      try { node.play().catch(function () {}); } catch (e) {}
+    });
+    room.on(LK.RoomEvent.TrackUnsubscribed, function (track) {
+      try { track.detach().forEach(function (n) { n.remove(); }); } catch (e) {}
+    });
+    room.on(LK.RoomEvent.DataReceived, handleLiveData);
+    room.on(LK.RoomEvent.ActiveSpeakersChanged, function (speakers) {
+      var me = room.localParticipant.identity;
+      var remote = false, local = false;
+      (speakers || []).forEach(function (p) {
+        if (p.identity === me) local = true; else remote = true;
+      });
+      if (remote) { state.agentSpeaking = true; setPhase('speaking', strings.speaking); return; }
+      state.agentSpeaking = false;
+      if (local && !state.muted) setPhase('listening', strings.listening);
+      else setPhase('connected', state.muted ? 'الميكروفون مكتوم' : strings.connected);
+    });
+    room.on(LK.RoomEvent.Reconnecting, function () { setPhase('connecting', 'إعادة الاتصال…'); });
+    room.on(LK.RoomEvent.Reconnected, function () { setPhase('connected', strings.connected); });
+    room.on(LK.RoomEvent.Disconnected, function () {
+      if (!state.live) return;
+      liveStop(true);
+      resetUI();
+      showError(strings.offline);
+    });
+    return room.connect(res.url, res.token).then(function () {
+      return room.localParticipant.setMicrophoneEnabled(true);
+    }).catch(function (err) {
+      try { room.disconnect(); } catch (e) {}
+      if (state.lkRoom === room) state.lkRoom = null;
+      if (err && (err.name === 'NotAllowedError' || err.name === 'PermissionDeniedError')) {
+        throw new Error(strings.locked);
+      }
+      throw new Error((err && err.message) || strings.error);
+    });
+  }
+
+  /* بدء المكالمة: رمز الغرفة من الخادم + تشغيل الوكيل + نشر الميكروفون */
+  function startCall() {
+    if (state.live || state.busy) return;
+    state.busy = true;
+    hideError();
+    el.start.style.display = 'none';
+    el.call.classList.add('on');
+    el.ctrl.style.display = 'flex';
+    el.mic.style.display = 'none';
+    state._trSeen = {};
+    setPhase('connecting', strings.connecting);
+    el.timer.textContent = '00:00';
+    msg('sys', 'جارٍ الاتصال الصوتي المباشر…');
+
+    api('/api/widget/public', { token: token, action: 'livekit', visitor: 'widget' })
+      .then(function (res) {
+        if (!res || res.error) throw new Error((res && res.error) || strings.error);
+        if (!res.url || !res.token) throw new Error(strings.error);
+        state.liveRoom = res.room_name;
+        state.liveCallId = res.call_id || null;
+        if (res.agent && res.agent.name) {
+          state.agentName = res.agent.name;
+          el.name.textContent = res.agent.name;
+          if (el.avText) el.avText.textContent = res.agent.name.trim().charAt(0);
+          el.sub.textContent = 'وكيل زيون · ' + (res.agent.dialect === 'saudi' ? 'لهجة سعودية' : 'متاح الآن');
+        }
+        return loadLiveKitSdk().then(function (LK) { return joinRoom(LK, res); });
+      })
+      .then(function () {
+        state.live = true;
+        state.busy = false;
+        startTimer();
+        setPhase('connected', strings.connected);
+        msg('sys', 'متصل — تحدث مباشرة وسيرد الوكيل بصوته');
+        startTranscriptPolling(state.liveCallId);
+      })
+      .catch(function (err) {
+        state.busy = false;
+        liveStop(false);
+        resetUI();
+        showError((err && err.message) || strings.error);
+      });
+  }
+
+  function endCall() {
+    var had = state.live;
+    liveStop(false);
+    cleanup();
+    resetUI();
+    if (had) msg('sys', strings.ended);
+  }
+
   /* ================= الأحداث ================= */
   btn.addEventListener('click', function () {
     var open = panel.classList.toggle('open');
     btn.classList.toggle('on', open);
   });
   el.close.addEventListener('click', function () {
-    if (state.callId) endCall();
+    if (state.callId || state.live) endCall();
     else { panel.classList.remove('open'); btn.classList.remove('on'); }
   });
   el.startBtn.addEventListener('click', startCall);
   el.end.addEventListener('click', endCall);
 
-  // الكتم: يوقف الاستماع ويعطل track الميكروفون فعلياً (أداء وخصوصية)
+  // الكتم: يوقف مسار الميكروفون في غرفة LiveKit (لا يُرسل صوت للوكيل)
   el.mute.addEventListener('click', function () {
     state.muted = !state.muted;
     el.mute.classList.toggle('on', state.muted);
+    if (state.lkRoom) {
+      state.lkRoom.localParticipant.setMicrophoneEnabled(!state.muted).catch(function () {});
+      setPhase(state.muted ? 'connected' : 'listening', state.muted ? 'الميكروفون مكتوم' : strings.listening);
+    }
     if (state.mediaStream) {
       state.mediaStream.getAudioTracks().forEach(function (t) { t.enabled = !state.muted; });
     }
-    if (state.muted) { stopListening(); setPhase('connected', 'الميكروفون مكتوم'); }
+    if (state.muted) { stopListening(); if (!state.lkRoom) setPhase('connected', 'الميكروفون مكتوم'); }
     else if (state.callId) { startListening(); }
   });
 
@@ -1286,20 +1479,28 @@
     else startListening();
   });
 
-  // إرسال نصي
+  // إرسال نصي — في مكالمة LiveKit يُرسل عبر قناة البيانات إلى الوكيل نفسه
   el.input.addEventListener('keydown', function (e) {
-    if (e.key === 'Enter' && el.input.value.trim()) {
-      var v = el.input.value.trim();
-      el.input.value = '';
-      turn(v);
+    if (e.key !== 'Enter') return;
+    var v = el.input.value.trim();
+    if (!v) return;
+    el.input.value = '';
+    if (state.live && state.liveRoom) {
+      api('/api/widget/public', { token: token, action: 'livekit_text', room_name: state.liveRoom, text: v })
+        .then(function (res) {
+          if (res && res.error) showError(res.error);
+        })
+        .catch(function () { showError(strings.offline); });
+      return;
     }
+    turn(v);
   });
 
   // إعادة المحاولة
   el.retry.addEventListener('click', function () { hideError(); if (!state.callId) startCall(); });
 
   // إيقاف كامل عند مغادرة الصفحة
-  window.addEventListener('beforeunload', function () { if (state.callId) endCall(); });
+  window.addEventListener('beforeunload', function () { if (state.callId || state.live) endCall(); });
   // تنظيف عند إخفاء التبويب (توفير CPU)
   document.addEventListener('visibilitychange', function () {
     if (document.hidden && state.callId && state.muted) stopListening();

@@ -61,7 +61,7 @@ export default function Widget() {
     <div>
       <PageHeader
         title="Website Call Widget"
-        description="ودجت مكالمة يُضمّن في موقعك — يستقبل نفس الوكيل المنشور عبر نفس المحرك (STT بالمتصفح، LLM وTTS من المزود المُعد)."
+        description="ودجت مكالمة يُضمّن في موقعك — مكالمة صوتية مباشرة عبر LiveKit WebRTC بنفس الوكيل المنشور ونفس محرك الصوت."
         actions={<Badge tone={w?.enabled ? 'brand' : 'amber'}>{w ? (w.enabled ? 'مُفعّل' : 'معطّل') : 'غير مُهيّأ'}</Badge>}
       />
 
@@ -136,8 +136,8 @@ export default function Widget() {
                     </div>
                   </div>
                   <div className="mt-3 space-y-1.5 text-[11.5px] text-text-secondary">
-                    <p>· الميكروفون يستخدم Web Speech API في المتصفح (ar-SA)</p>
-                    <p>· الردود تُولّد من محرك زيون بالصوت المُعدّ عبر الخادم</p>
+                    <p>· الميكروفون يُبث مباشرة عبر LiveKit WebRTC (بلا تعرّف كلام في المتصفح)</p>
+                    <p>· الردود تُولّد من محرك زيون بالصوت المُعدّ وتُبث في الغرفة نفسها</p>
                     <p>· المكالمات تُسجّل في لوحة مكالمات شركتك كمصدر «website_widget»</p>
                   </div>
                 </>
@@ -150,10 +150,10 @@ export default function Widget() {
           <Card className="p-5">
             <p className="mb-2 flex items-center gap-2 text-[13px] font-semibold text-text-main"><Globe className="h-4 w-4 text-brand-400" />كيف يعمل</p>
             <div className="space-y-2 text-[12px] leading-6 text-text-muted">
-              <p>1. زائر موقعك يضغط زر المكالمة → تُفتح جلسة مكالمة حقيقية في محرك زيون</p>
-              <p>2. كلامه يُحوّل نصاً في متصفحه (STT) ثم يُعالج في المحرك: نية ← رد LLM ← تقسيم جمل</p>
-              <p>3. الصوت يُولّد من المزود المُعدّ (Groq Orpheus) بصوت الوكيل ويُشغّل في الويدجت</p>
-              <p>4. المقاطعة مدعومة: كلام الزائر أثناء رد الوكيل يوقف التشغيل ويلغي الجمل المعلقة</p>
+              <p>1. زائر موقعك يضغط زر المكالمة → ينضم إلى غرفة LiveKit WebRTC مع الوكيل</p>
+              <p>2. صوته يصل إلى الخادم ويُحوّل نصاً (Deepgram) ثم يُعالج: نية ← رد LLM ← تقسيم جمل</p>
+              <p>3. الصوت يُولّد من المزود المُعدّ (Groq Orpheus) ويُبث في الغرفة نفسها</p>
+              <p>4. المقاطعة مدعومة: كلام الزائر أثناء رد الوكيل يوقف الصوت ويلغي الجمل المعلقة</p>
             </div>
           </Card>
         </div>

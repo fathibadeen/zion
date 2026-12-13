@@ -1,7 +1,7 @@
 import { useQuery } from '@tanstack/react-query';
 import { api } from '../lib/api';
 import type {
-  Agent, CallDetail, CallRow, DashboardData, EngineStatus, KnowledgeData,
+  Agent, CallDetail, CallInsights, CallRow, DashboardData, EngineStatus, KnowledgeData,
   PhoneNumber, ProviderSetting, SipTrunk, TeamMember, TransferDestination, UsagePageData,
 } from '../types';
 
@@ -50,7 +50,7 @@ export function useCalls(
   params.set('page', String(filters.page || 1));
   params.set('limit', '20');
   const qs = params.toString();
-  return useQuery<{ calls: CallRow[]; total: number; page: number; limit: number }>({
+  return useQuery<{ calls: CallRow[]; total: number; page: number; limit: number; insights?: CallInsights }>({
     queryKey: ['calls', orgId, qs],
     queryFn: () => api(`/api/calls?${qs}`, { orgId }),
     enabled: Boolean(orgId),

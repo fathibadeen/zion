@@ -2,7 +2,7 @@ import { useSearchParams } from 'react-router-dom';
 import { useOrg } from '../contexts/OrgContext';
 import { useAgents } from '../hooks/queries';
 import TestConsole from '../components/agents/TestConsole';
-import VoiceCallPanel from '../components/agents/VoiceCallPanel';
+import LiveKitCallPanel from '../components/agents/LiveKitCallPanel';
 import { Tabs } from '../components/ui';
 import { ErrorState, PageHeader } from '../components/bits';
 import { Card, Spinner } from '../components/ui';
@@ -13,7 +13,7 @@ import { Button } from '../components/ui';
 
 export default function AgentTestPage() {
   const [params] = useSearchParams();
-  const [mode, setMode] = useState<'voice' | 'text'>('voice');
+  const [mode, setMode] = useState<'text' | 'livekit'>('livekit');
   const agentId = params.get('id');
   const { activeOrg } = useOrg();
   const { data, isLoading, error, refetch } = useAgents(activeOrg?.id);
@@ -52,7 +52,7 @@ export default function AgentTestPage() {
     <div>
       <PageHeader
         title={`اختبار: ${agent.name}`}
-        description="مكالمة صوتية طبيعية بضغطة واحدة أو محادثة نصية — عبر المحرك ووكلائك المنشورين."
+        description="مكالمة صوتية مباشرة عبر LiveKit WebRTC بضغطة واحدة — أو محادثة نصية، عبر المحرك ووكلائك المنشورين."
         actions={
           <Link to={`/app/agents/edit?id=${agent.id}`}>
             <Button variant="outline" size="sm">تعديل الوكيل</Button>
@@ -60,17 +60,17 @@ export default function AgentTestPage() {
         }
       />
       <div className="mb-4">
-        <Tabs<'voice' | 'text'>
+        <Tabs<'text' | 'livekit'>
           tabs={[
-            { id: 'voice', label: 'مكالمة صوتية (Full-Duplex)', icon: <PhoneCall className="h-3.5 w-3.5" /> },
+            { id: 'livekit', label: 'LiveKit WebRTC (افتراضي)', icon: <PhoneCall className="h-3.5 w-3.5" /> },
             { id: 'text', label: 'محادثة نصية', icon: <MessageSquareText className="h-3.5 w-3.5" /> },
           ]}
           active={mode}
           onChange={setMode}
         />
       </div>
-      {mode === 'voice' ? (
-        <VoiceCallPanel agent={agent} organizationId={activeOrg.id} />
+      {mode === 'livekit' ? (
+        <LiveKitCallPanel agent={agent} organizationId={activeOrg.id} />
       ) : (
         <TestConsole agent={agent} organizationId={activeOrg.id} />
       )}
