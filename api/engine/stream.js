@@ -20,6 +20,8 @@ import { isLikelyEcho } from '../../engine/echo-guard.js';
 import { SESSION_STATE } from '../../engine/realtime/states.js';
 import { DEFAULT_VOICE } from '../../engine/providers/tts.js';
 import { COST_RATES } from '../../engine/index.js';
+import { assertCallAllowed } from '../../engine/usage-limits.js';
+import { runLiveWorkflowTurn, triggerForCallSource } from '../../engine/workflow-runtime.js';
 
 function writeEvent(res, event) {
   try {
@@ -36,6 +38,8 @@ export default withApi(async (req, res) => {
   const authUser = await requireUser(req);
   const organizationId = getOrgId(req);
   await requireMembership(authUser, organizationId);
+  // فرض حصة الخطة على كل دورة متدفقة
+  await assertCallAllowed(organizationId);
 
   const body = req.body || {};
   const callId = body.call_id;
@@ -99,6 +103,35 @@ export default withApi(async (req, res) => {
     return res.end();
   }
 
+  // سير العمل الحيّ: مسار نشط يطابق القناة → رد حتمي يُنطق بلا LLM
+  let workflowHandled = null;
+  try {
+    workflowHandled = await runLiveWorkflowTurn({
+      organizationId,
+      agentId: call.agent?.id || call.call?.agent_id || null,
+      trigger: triggerForCallSource(call.call?.source),
+      text: utterance,
+      context: { call_id: callId, channel: call.call?.source || 'phone' },
+      callId,
+    });
+  } catch (wfErr) {
+    console.error('[engine:stream] workflow:', wfErr && wfErr.message);
+  }
+  let workflowTool = null;
+  if (workflowHandled && workflowHandled.handled && workflowHandled.reply) {
+    await call.addEvent('workflow.executed', {
+      workflow_id: workflowHandled.workflow_id,
+      workflow_name: workflowHandled.workflow_name,
+      status: workflowHandled.status,
+      run_id: workflowHandled.run_id || null,
+      transferred: Boolean(workflowHandled.transferred),
+      waited_for: workflowHandled.waiting_for || null,
+    });
+    if (workflowHandled.transferred) await call.persistCall({ transfer_requested: true });
+    const wfReply = workflowHandled.reply;
+    workflowTool = { name: 'workflow', patienceMs: 1000, run: async () => ({ ok: true, speech: wfReply }) };
+  }
+
   session.context.systemPrompt = call.systemPrompt;
   session.metrics.turnId = session.turns + 1;
   session.metrics.mark('speech_end');
@@ -158,6 +191,7 @@ export default withApi(async (req, res) => {
       agent: call.agent,
       knowledge: call.knowledge,
       voice,
+      tool: workflowTool,
       onEvent: () => {},
     })) {
       if (clientGone) break;

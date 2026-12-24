@@ -14,11 +14,13 @@ import { createDeepgramStreaming, createDeepgramBatch } from './providers/deepgr
 import { getLLMProvider } from './providers/llm.js';
 import { getTTSProvider, ORPHEUS_SA_SAMPLE_RATE } from './providers/tts.js';
 import { buildSystemPrompt } from './conversation.js';
+import { runLiveWorkflowTurn, triggerForCallSource } from './workflow-runtime.js';
+import { assertCallAllowed } from './usage-limits.js';
 import { SentenceAssembler } from './realtime/sentences.js';
 import { SpeechSegmenter } from './providers/vad.js';
 import { createOrpheusPipeline } from './realtime/orpheus-pipeline.js';
 import {
-  looksLikeNoise, isGreetingOnly, hasGreeting, hasHumanRequest,
+  looksLikeNoise, isGreetingOnly, hasGreeting, hasHumanRequest, normalizeArabicText,
 } from './voice/arabic-utils.js';
 import {
   createBookingFlow, handleBookingTurn, markBookingSaved, bookingSummarySpoken,
@@ -69,6 +71,7 @@ export class LiveKitAgent {
   constructor({
     url, apiKey, apiSecret, roomName,
     agent = null, organization = null, knowledge = null,
+    callId = null, source = 'website_widget',
     onTranscript = null, onEvent = null, onBooking = null, onEnd = null,
   }) {
     this.url = url;
@@ -84,6 +87,9 @@ export class LiveKitAgent {
     this.agent = agent;
     this.organization = organization;
     this.knowledge = knowledge || { profile: {}, faqs: [] };
+    this.callId = callId || null;
+    this.channelSource = source || 'website_widget';
+    this.workflowTrigger = triggerForCallSource(this.channelSource);
     this.systemPrompt = `${buildSystemPrompt({ agent: agent || {}, organization: organization || {}, knowledge: this.knowledge })}\n${VOICE_ADDENDUM}`;
     this.voiceId = (agent && agent.voice_id) || 'abdullah';
     this.greeting = (agent && agent.greeting) ? String(agent.greeting).trim() : '';
@@ -105,6 +111,8 @@ export class LiveKitAgent {
     this.keepAliveTimer = null;
     this.pendingText = '';
     this.lastOutputRms = 0;
+    this.lastOutputAt = 0;
+    this.agentAudioText = '';
     this.lastAbortCause = null;
 
     // خطّافات التسجيل (لوحة المكالمات) — اختيارية
@@ -264,6 +272,10 @@ export class LiveKitAgent {
       segmenter: new SpeechSegmenter({ silenceTimeoutMs: 700, incompleteSilenceTimeoutMs: 1400, minSpeechMs: 180, bargeInGuardMs: 500 }),
       currentText: '',
       confidence: null,
+      // آخر لحظة سُمع فيها كلام حقيقي من المتصل (لتمييزه عن صدى صوت الوكيل)
+      callerSpeechAt: 0,
+      // هل أنهى المتصل جملته (speech_final/UtteranceEnd) وما زالت بانتظار دور الوكيل؟
+      utteranceDone: false,
       running: true,
     };
     this.participants.set(identity, state);
@@ -287,7 +299,9 @@ export class LiveKitAgent {
           // كتم الصدى: ما دام الوكيل يتكلم، الصوت الوارد الأضعف من صوتنا الصادر
           // بمرتين هو سماع المتصل لنا لا كلام منه. لا يُحسب كلاماً ولا مقاطعة.
           const echoLikely = this.agentSpeaking && this.lastOutputRms > 0.01 && energy < this.lastOutputRms * 2;
-          const vad = state.segmenter.push({ speech: energy > SILENCE_THRESHOLD && !echoLikely, energy }, this.agentSpeaking);
+          const callerTalking = energy > SILENCE_THRESHOLD && !echoLikely;
+          if (callerTalking) state.callerSpeechAt = Date.now();
+          const vad = state.segmenter.push({ speech: callerTalking, energy }, this.agentSpeaking);
           if (vad && vad.type === 'barge_in' && this.agentSpeaking && !this._greetingActive && (Date.now() - this.agentSpeechStartedAt) > 1500) {
             console.log('[livekit-agent] barge-in after', Date.now() - this.agentSpeechStartedAt, 'ms of agent speech');
             this.emitEvent('barge_in', { after_ms: Date.now() - this.agentSpeechStartedAt });
@@ -311,6 +325,24 @@ export class LiveKitAgent {
     void this.publishText(CLARIFY_REPLY);
   }
 
+  /**
+   * صدى صوت الوكيل يعود عبر ميكروفون المتصل فيُنسخ كنص. لا نرفض النص إلا إذا:
+   * - نحن نرسل صوتاً الآن، و
+   * - لم نرَ كلاماً حقيقياً من المتصل حديثاً، و
+   * - كلمات النص تشبه كلمات الوكيل المنطوقة.
+   * مقارنة مستوى الصوت وحدها كانت ترفض كلام المتصل أثناء دور الوكيل.
+   */
+  isLikelyEcho(state, text = '') {
+    if (!this.agentSpeaking || !this.lastOutputAt || Date.now() - this.lastOutputAt > 400) return false;
+    if (state.callerSpeechAt && Date.now() - state.callerSpeechAt < 1200) return false;
+    const words = normalizeArabicText(text).split(/\s+/).filter((w) => w.length > 1);
+    const spoken = new Set(normalizeArabicText(this.agentAudioText).split(/\s+/).filter(Boolean));
+    if (!spoken.size) return true;
+    if (!words.length) return true;
+    const hits = words.filter((w) => spoken.has(w)).length / words.length;
+    return hits >= 0.6;
+  }
+
   async consumeSttEvents(state) {
     const stt = state.stt;
     if (!stt) return;
@@ -319,22 +351,32 @@ export class LiveKitAgent {
         if (!this.running || !state.running) break;
         if (ev.type === 'final' && typeof ev.confidence === 'number') state.confidence = ev.confidence;
         if (ev.type === 'speech_started') {
-          if (this.agentSpeaking && !this._greetingActive && (Date.now() - this.agentSpeechStartedAt) > 800) this.bargeIn();
+          // لا نقاطع بسبب صدى صوتنا؛ نقاطع فقط إذا سُمع كلام حقيقي من المتصل
+          const callerTalking = state.callerSpeechAt && Date.now() - state.callerSpeechAt < 1500;
+          if (this.agentSpeaking && !this._greetingActive && callerTalking && (Date.now() - this.agentSpeechStartedAt) > 800) this.bargeIn();
         } else if (ev.type === 'final') {
-          if (this.agentSpeaking) { state.currentText = ''; continue; }
           if (ev.text) {
-            if (looksLikeNoise(ev.text)) {
+            // نص يصل أثناء دور الوكيل لا يُهمل: إن لم يكن صدى نُبقيه للتكملة
+            if (this.agentSpeaking && this.isLikelyEcho(state, ev.text)) continue;
+            // الأرقام وحدها ليست ضجيجاً: العميل قد يقول الجوال أو الوقت أرقاماً فقط
+            if (looksLikeNoise(ev.text) && !/\p{Nd}/u.test(ev.text)) {
               this.maybeClarify('noise');
-              state.currentText = '';
+              if (!this.agentSpeaking) { state.currentText = ''; state.utteranceDone = false; }
               continue;
             }
-            state.currentText = (state.currentText + ' ' + ev.text).trim();
+            state.currentText = (state.currentText + ' ' + ev.text).trim().slice(-600);
           }
-          if (ev.speech_final && state.currentText && !this.processing) {
+          if (ev.speech_final && state.currentText) {
+            if (this.agentSpeaking || this.processing) {
+              // المتصل أنهى جملته والوكيل ما زال يتكلم: نُبقيها كاملة ونعالجها بعد الدور
+              state.utteranceDone = true;
+              continue;
+            }
             const text = state.currentText;
             const confidence = state.confidence;
             state.currentText = '';
             state.confidence = null;
+            state.utteranceDone = false;
             if (typeof confidence === 'number' && confidence < LOW_CONFIDENCE && text.split(' ').length <= 3) {
               this.maybeClarify('low_confidence');
               continue;
@@ -342,15 +384,16 @@ export class LiveKitAgent {
             void this.processTurn(text);
           }
         } else if (ev.type === 'utterance_end') {
-          if (this.agentSpeaking) { state.currentText = ''; continue; }
-          if (state.currentText && !this.processing) {
-            const text = state.currentText;
-            state.currentText = '';
-            void this.processTurn(text);
-          } else if (state.currentText && this.processing) {
-            this.pendingText = ((this.pendingText || '') + ' ' + state.currentText).trim();
-            state.currentText = '';
+          if (!state.currentText) continue;
+          if (this.agentSpeaking || this.processing) {
+            state.utteranceDone = true;
+            continue;
           }
+          const text = state.currentText;
+          state.currentText = '';
+          state.confidence = null;
+          state.utteranceDone = false;
+          void this.processTurn(text);
         } else if (ev.type === 'error') {
           console.error('[livekit-agent] stt error', ev.text);
         }
@@ -385,8 +428,61 @@ export class LiveKitAgent {
     const signal = this.abortController.signal;
     this.agentSpeaking = true;
     this.agentSpeechStartedAt = Date.now();
+    this.agentAudioText = '';
 
     this.emitTranscript('caller', text);
+
+    // 1) فرض حصة الخطة قبل أي توليد (المكالمة الجارية تتوقف عند نفاد الدقائق)
+    if (this.organization && this.organization.id) {
+      try {
+        await assertCallAllowed(this.organization.id);
+      } catch (quotaErr) {
+        if (quotaErr && quotaErr.statusCode === 402) {
+          const limitMsg = 'انتهت دقائق الخطة لهذا الشهر. رقِّ الخطة أو انتظر بداية الشهر الجديد.';
+          this.emitEvent('quota.blocked', { code: quotaErr.code || 'plan_minutes_exhausted', message: quotaErr.message });
+          this.history.push({ role: 'caller', content: text });
+          this.history.push({ role: 'agent', content: limitMsg });
+          await this.speakShortReply(limitMsg);
+          void this.stop();
+          return;
+        }
+        throw quotaErr;
+      }
+    }
+
+    // 2) سير العمل الحيّ: مسار نشط يطابق القناة → رد حتمي بلا LLM
+    let workflowHandled = null;
+    if (this.organization && this.organization.id) {
+      try {
+        workflowHandled = await runLiveWorkflowTurn({
+          organizationId: this.organization.id,
+          agentId: this.agent?.id || null,
+          trigger: this.workflowTrigger,
+          text,
+          input: {},
+          context: { call_id: this.callId, channel: this.channelSource },
+          callId: this.callId,
+        });
+      } catch (wfErr) {
+        console.error('[livekit-agent] workflow turn failed', wfErr && wfErr.message);
+      }
+    }
+    if (workflowHandled && workflowHandled.handled && workflowHandled.reply) {
+      this.emitEvent('workflow.executed', {
+        workflow_id: workflowHandled.workflow_id,
+        workflow_name: workflowHandled.workflow_name,
+        status: workflowHandled.status,
+        run_id: workflowHandled.run_id || null,
+        transferred: Boolean(workflowHandled.transferred),
+        waited_for: workflowHandled.waiting_for || null,
+      });
+      if (workflowHandled.transferred) this.callback.requested = true;
+      this.history.push({ role: 'caller', content: text });
+      this.history.push({ role: 'agent', content: workflowHandled.reply });
+      await this.speakShortReply(workflowHandled.reply);
+      return;
+    }
+
     // الحجز لا يُحفظ قبل تأكيد المتصل للملخص
     const bookingStep = handleBookingTurn(this.booking, text);
     if (hasHumanRequest(text)) this.callback.requested = true;
@@ -471,6 +567,7 @@ export class LiveKitAgent {
         if (firstAudioMs == null) firstAudioMs = Date.now() - startedAt;
         await this.publishPcm(chunk.pcm, chunk.sample_rate || TTS_SAMPLE_RATE, signal);
         spokenText += (spokenText ? ' ' : '') + (chunk.text || '');
+        if (chunk.text) this.agentAudioText = (this.agentAudioText + ' ' + chunk.text).trim().slice(-500);
       }
     } catch (e) {
       if (e && e.name !== 'AbortError') console.error('[livekit-agent] publish error', e && e.message);
@@ -556,11 +653,23 @@ export class LiveKitAgent {
     this.flushPending();
   }
 
+  /**
+   * بعد انتهاء دور الوكيل: يُرسل ما قاله المتصل أثناءه كاملاً، مرة واحدة.
+   * النص الذي لم يُنهِه المتصل يبقى للدور التالي (لا جملة مبتورة).
+   */
   flushPending() {
-    if (!this.pendingText) return;
-    const t = this.pendingText;
-    this.pendingText = '';
-    void this.processTurn(t);
+    if (this.agentSpeaking || this.processing) return;
+    const parts = [];
+    if (this.pendingText) { parts.push(this.pendingText); this.pendingText = ''; }
+    for (const [, st] of this.participants) {
+      if (!st.currentText || !st.utteranceDone) continue;
+      parts.push(st.currentText);
+      st.currentText = '';
+      st.confidence = null;
+      st.utteranceDone = false;
+    }
+    const text = parts.join(' ').trim();
+    if (text) void this.processTurn(text);
   }
 
   /** نشر نص (ترحيب أو رد) عبر TTS+PCM بدون LLM. */
@@ -570,6 +679,7 @@ export class LiveKitAgent {
     this.abortController = ac;
     this.agentSpeaking = true;
     this.agentSpeechStartedAt = Date.now();
+    this.agentAudioText = '';
     if (isGreeting) this._greetingActive = true;
     const pipeline = createOrpheusPipeline({
       tts: this.tts,
@@ -596,6 +706,8 @@ export class LiveKitAgent {
     this.abortController = null;
     this._greetingActive = false;
     if (isGreeting) this.history.push({ role: 'agent', content: text });
+    // كلام المتصل أثناء التحية/الرد القصير يُعالج الآن بعد أن انتهى دورنا
+    this.flushPending();
   }
 
   async publishPcm(pcmBuffer, sampleRate, signal) {
@@ -604,6 +716,7 @@ export class LiveKitAgent {
     let sum = 0;
     for (let i = 0; i < out.length; i += 16) { const v = out[i] / 32768; sum += v * v; }
     this.lastOutputRms = Math.sqrt(sum / Math.max(1, Math.ceil(out.length / 16)));
+    this.lastOutputAt = Date.now();
     const samples = new Int16Array(pcmBuffer.buffer, pcmBuffer.byteOffset, Math.floor(pcmBuffer.byteLength / 2));
     const frameSamples = Math.max(1, Math.floor(sampleRate * 0.02));
     for (let i = 0; i < samples.length; i += frameSamples) {

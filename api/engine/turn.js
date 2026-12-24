@@ -6,6 +6,7 @@
  */
 import { withApi, requireUser, requireMembership, getOrgId, ApiError } from '../../engine/api-helpers.js';
 import { CallSession } from '../../engine/session.js';
+import { assertCallAllowed } from '../../engine/usage-limits.js';
 
 /** أقفال الدورات لكل مكالمة — تمنع ردّين متزامنين (مصدر شائع لـ«يتخبط» و«يردد»). */
 const callTurnLocks = new Map();
@@ -45,6 +46,8 @@ export default withApi(async (req, res) => {
   const authUser = await requireUser(req);
   const organizationId = getOrgId(req);
   await requireMembership(authUser, organizationId);
+  // فرض حصة الخطة على كل دورة (المكالمة الجارية تتوقف عند نفاد الدقائق)
+  await assertCallAllowed(organizationId);
 
   const { call_id, utterance, interrupted, stt_source, speech_duration_ms, energy, is_final, noise_floor } = req.body || {};
   if (!call_id) throw new ApiError(400, 'معرّف الجلسة (call_id) مطلوب');

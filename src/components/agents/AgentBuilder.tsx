@@ -3,12 +3,12 @@ import { useNavigate } from 'react-router-dom';
 import { useFieldArray, useForm } from 'react-hook-form';
 import { z } from 'zod';
 import {
-  AudioLines, Bot, Building2, Check, CheckCircle2, Languages, MessageSquareText,
+  AudioLines, Bot, Building2, Check, CheckCircle2, Clock, Languages, MessageSquareText,
   Plus, Save, Sparkles, Trash2,
 } from 'lucide-react';
 import { api } from '../../lib/api';
 import { useToast } from '../../contexts/ToastContext';
-import { Button, Card, Field, Input, Select, Textarea } from '../ui';
+import { Button, Card, Field, Input, Select, Switch, Textarea } from '../ui';
 import VoicePicker from './VoicePicker';
 import { cn } from '../../lib/utils';
 import type { Agent, KnowledgeData } from '../../types';
@@ -23,7 +23,24 @@ const stepSchemas: Record<number, z.ZodTypeAny> = {
   6: z.object({ greeting: z.string().min(6, 'رسالة الترحيب مطلوبة (6 أحرف على الأقل)') }).passthrough(),
   7: z.object({}).passthrough(),
   8: z.object({}).passthrough(),
+  9: z.object({}).passthrough(),
 };
+
+const DAYS = [
+  { key: 'sun', label: 'الأحد' }, { key: 'mon', label: 'الاثنين' }, { key: 'tue', label: 'الثلاثاء' },
+  { key: 'wed', label: 'الأربعاء' }, { key: 'thu', label: 'الخميس' }, { key: 'fri', label: 'الجمعة' },
+  { key: 'sat', label: 'السبت' },
+];
+
+export interface EscalationRuleDraft {
+  type: 'keyword' | 'intent' | 'repeated_failures';
+  keywords: string;
+  intents: string;
+  after_failures: number;
+  action: 'transfer' | 'message';
+  message: string;
+  destination: string;
+}
 
 export interface AgentFormValues {
   name: string;
@@ -43,6 +60,13 @@ export interface AgentFormValues {
     policies: string;
   };
   faqs: { question: string; answer: string }[];
+  working_hours_enabled: boolean;
+  working_hours_timezone: string;
+  working_hours_days: Record<string, { start: string; end: string }[]>;
+  after_hours_mode: 'normal' | 'message' | 'transfer' | 'voicemail';
+  after_hours_message: string;
+  after_hours_transfer_to: string;
+  escalation_rules: EscalationRuleDraft[];
 }
 
 const STEPS = [
@@ -53,7 +77,8 @@ const STEPS = [
   { id: 5, title: 'الصوت', icon: AudioLines, fields: ['voice_id'] },
   { id: 6, title: 'رسالة الترحيب', icon: MessageSquareText, fields: ['greeting'] },
   { id: 7, title: 'معلومات الشركة', icon: Building2, fields: [] },
-  { id: 8, title: 'الحفظ والاختبار', icon: CheckCircle2, fields: [] },
+  { id: 8, title: 'دورة الحياة', icon: Clock, fields: [] },
+  { id: 9, title: 'الحفظ والاختبار', icon: CheckCircle2, fields: [] },
 ];
 
 const PERSONALITY_PROMPTS: Record<string, string> = {
@@ -120,6 +145,21 @@ export default function AgentBuilder({
         policies: knowledge?.profile?.policies || '',
       },
       faqs: (knowledge?.faqs || []).map((f) => ({ question: f.question, answer: f.answer })),
+      working_hours_enabled: Boolean(agent?.working_hours?.enabled),
+      working_hours_timezone: agent?.working_hours?.timezone || 'Asia/Riyadh',
+      working_hours_days: agent?.working_hours?.days || {},
+      after_hours_mode: agent?.after_hours_behavior?.mode || 'normal',
+      after_hours_message: agent?.after_hours_behavior?.message || '',
+      after_hours_transfer_to: agent?.after_hours_behavior?.transfer_to || '',
+      escalation_rules: (agent?.escalation_rules || []).map((r) => ({
+        type: r.type || 'keyword',
+        keywords: (r.keywords || []).join('، '),
+        intents: (r.intents || []).join(', '),
+        after_failures: r.after_failures || 2,
+        action: r.action || 'transfer',
+        message: r.message || '',
+        destination: r.destination || '',
+      })),
     }),
     [agent, knowledge]
   );
@@ -129,6 +169,26 @@ export default function AgentBuilder({
 
   const values = watch();
   const currentStep = STEPS.find((s) => s.id === step)!;
+  const rules = values.escalation_rules || [];
+  const updateRule = (index: number, patch: Partial<EscalationRuleDraft>) => {
+    setValue('escalation_rules', rules.map((r, i) => (i === index ? { ...r, ...patch } : r)), { shouldDirty: true });
+  };
+  const appendRule = () => setValue('escalation_rules', [
+    ...rules,
+    { type: 'keyword', keywords: '', intents: '', after_failures: 2, action: 'transfer', message: '', destination: '' },
+  ], { shouldDirty: true });
+  const removeRule = (index: number) => setValue('escalation_rules', rules.filter((_, i) => i !== index), { shouldDirty: true });
+  const setDayRange = (key: string, start: string, end: string) => {
+    const days = { ...(values.working_hours_days || {}) };
+    if (!start || !end) delete days[key];
+    else days[key] = [{ start, end }];
+    setValue('working_hours_days', days, { shouldDirty: true });
+  };
+  const clearDay = (key: string) => {
+    const days = { ...(values.working_hours_days || {}) };
+    delete days[key];
+    setValue('working_hours_days', days, { shouldDirty: true });
+  };
 
   const goNext = () => {
     const parsed = stepSchemas[step].safeParse(getValues());
@@ -181,6 +241,23 @@ export default function AgentBuilder({
         voice_id: form.voice_id,
         greeting: form.greeting.trim(),
         status: agent?.status === 'active' ? 'active' : 'draft',
+        working_hours: form.working_hours_enabled
+          ? { enabled: true, timezone: form.working_hours_timezone || 'Asia/Riyadh', days: form.working_hours_days || {} }
+          : null,
+        after_hours_behavior: form.after_hours_mode === 'normal'
+          ? null
+          : { mode: form.after_hours_mode, message: form.after_hours_message || '', transfer_to: form.after_hours_transfer_to || null },
+        escalation_rules: (form.escalation_rules || []).map((r, i) => ({
+          id: `rule_${i + 1}`,
+          enabled: true,
+          type: r.type,
+          keywords: r.keywords ? r.keywords.split(/[،,\n]/).map((k) => k.trim()).filter(Boolean) : [],
+          intents: r.intents ? r.intents.split(/[،,\s]+/).map((k) => k.trim()).filter(Boolean) : [],
+          after_failures: Number(r.after_failures) || 2,
+          action: r.action,
+          message: r.message || '',
+          destination: r.destination || null,
+        })),
         knowledge: {
           profile: {
             ...form.profile,
@@ -425,7 +502,124 @@ export default function AgentBuilder({
               </div>
             )}
 
-            {step === 8 && <ReviewStep values={values} organizationName={organizationName} />}
+            {step === 8 && (
+              <div className="space-y-5">
+                <div className="rounded-xl border border-line/70 bg-ink-900/40 p-4">
+                  <div className="mb-3 flex items-center justify-between gap-3">
+                    <div>
+                      <p className="text-[13.5px] font-semibold text-text-main">ساعات العمل</p>
+                      <p className="text-[11px] text-text-secondary">خارجها يتبع الوكيل السلوك البديل أدناه</p>
+                    </div>
+                    <Switch checked={Boolean(values.working_hours_enabled)} onChange={(v) => setValue('working_hours_enabled', v, { shouldDirty: true })} />
+                  </div>
+                  {values.working_hours_enabled && (
+                    <>
+                      <Field label="المنطقة الزمنية">
+                        <Input dir="ltr" {...register('working_hours_timezone')} placeholder="Asia/Riyadh" />
+                      </Field>
+                      <div className="mt-3 space-y-2">
+                        {DAYS.map((d) => {
+                          const range = (values.working_hours_days || {})[d.key]?.[0];
+                          return (
+                            <div key={d.key} className="flex items-center gap-2">
+                              <span className="w-16 text-[12px] text-text-secondary">{d.label}</span>
+                              <Input type="time" value={range?.start || ''} onChange={(e) => setDayRange(d.key, e.target.value, range?.end || '18:00')} className="w-28" />
+                              <span className="text-text-muted">—</span>
+                              <Input type="time" value={range?.end || ''} onChange={(e) => setDayRange(d.key, range?.start || '09:00', e.target.value)} className="w-28" />
+                              {range && (
+                                <button type="button" onClick={() => clearDay(d.key)} className="text-text-secondary transition hover:text-red-400" aria-label="مسح اليوم">
+                                  <Trash2 className="h-4 w-4" />
+                                </button>
+                              )}
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </>
+                  )}
+                </div>
+
+                <div className="space-y-3 rounded-xl border border-line/70 bg-ink-900/40 p-4">
+                  <p className="text-[13.5px] font-semibold text-text-main">السلوك خارج ساعات العمل</p>
+                  <Field label="الوضع">
+                    <Select {...register('after_hours_mode')}>
+                      <option value="normal">يعمل كالمعتاد (بلا تغيير)</option>
+                      <option value="message">رسالة فقط</option>
+                      <option value="transfer">رسالة ثم تحويل لموظف</option>
+                      <option value="voicemail">رسالة تسجيل رسالة</option>
+                    </Select>
+                  </Field>
+                  {values.after_hours_mode !== 'normal' && (
+                    <>
+                      <Field label="نص الرسالة" hint="اتركه فارغاً لاستخدام الرسالة الافتراضية">
+                        <Textarea {...register('after_hours_message')} placeholder="حالياً خارج ساعات العمل، يرجى التواصل معنا خلال ساعات الدوام." />
+                      </Field>
+                      {values.after_hours_mode === 'transfer' && (
+                        <Field label="رقم/معرّف جهة التحويل (اختياري)" hint="من أرقام التحويل المصرّح بها في الإعدادات">
+                          <Input dir="ltr" {...register('after_hours_transfer_to')} placeholder="0555123456" />
+                        </Field>
+                      )}
+                    </>
+                  )}
+                </div>
+
+                <div className="rounded-xl border border-line/70 bg-ink-900/40 p-4">
+                  <div className="mb-3 flex items-center justify-between gap-3">
+                    <div>
+                      <p className="text-[13.5px] font-semibold text-text-main">قواعد التصعيد</p>
+                      <p className="text-[11px] text-text-secondary">كلمات مفتاحية أو نية أو تكرار عدم الفهم ← تحويل أو رسالة</p>
+                    </div>
+                    <Button type="button" variant="outline" size="sm" icon={<Plus className="h-3.5 w-3.5" />} onClick={appendRule}>
+                      إضافة قاعدة
+                    </Button>
+                  </div>
+                  {rules.length === 0 ? (
+                    <p className="rounded-xl border border-dashed border-line p-4 text-center text-[12px] text-text-secondary">لا قواعد بعد</p>
+                  ) : (
+                    <div className="space-y-3">
+                      {rules.map((rule, index) => (
+                        <div key={index} className="space-y-2 rounded-xl border border-line/70 bg-ink-850/60 p-3.5">
+                          <div className="flex items-center justify-between">
+                            <span className="font-mono text-[10px] text-text-secondary">قاعدة #{index + 1}</span>
+                            <button type="button" onClick={() => removeRule(index)} className="text-text-secondary transition hover:text-red-400" aria-label="حذف القاعدة">
+                              <Trash2 className="h-4 w-4" />
+                            </button>
+                          </div>
+                          <div className="grid gap-2 sm:grid-cols-2">
+                            <Select value={rule.type} onChange={(e) => updateRule(index, { type: e.target.value as EscalationRuleDraft['type'] })}>
+                              <option value="keyword">كلمات مفتاحية</option>
+                              <option value="intent">نية (intent)</option>
+                              <option value="repeated_failures">تكرار عدم الفهم</option>
+                            </Select>
+                            <Select value={rule.action} onChange={(e) => updateRule(index, { action: e.target.value as EscalationRuleDraft['action'] })}>
+                              <option value="transfer">تحويل لموظف</option>
+                              <option value="message">رسالة فقط</option>
+                            </Select>
+                          </div>
+                          {rule.type === 'keyword' && (
+                            <Input value={rule.keywords} onChange={(e) => updateRule(index, { keywords: e.target.value })} placeholder="كلمات مفصولة بفاصلة: شكوى، مدير، موظف" />
+                          )}
+                          {rule.type === 'intent' && (
+                            <Input dir="ltr" value={rule.intents} onChange={(e) => updateRule(index, { intents: e.target.value })} placeholder="transfer, complaint" />
+                          )}
+                          {rule.type === 'repeated_failures' && (
+                            <Field label="بعد كم رد غير مفهوم؟">
+                              <Input type="number" min={1} max={10} value={rule.after_failures} onChange={(e) => updateRule(index, { after_failures: Number(e.target.value) || 2 })} />
+                            </Field>
+                          )}
+                          <Input value={rule.message} onChange={(e) => updateRule(index, { message: e.target.value })} placeholder="رسالة الرد (اختياري)" />
+                          {rule.action === 'transfer' && (
+                            <Input dir="ltr" value={rule.destination} onChange={(e) => updateRule(index, { destination: e.target.value })} placeholder="رقم جهة التحويل (اختياري)" />
+                          )}
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              </div>
+            )}
+
+            {step === 9 && <ReviewStep values={values} organizationName={organizationName} />}
           </div>
 
           <div className="mt-8 flex items-center justify-between gap-3 border-t border-line/60 pt-5">
@@ -456,7 +650,8 @@ const STEP_HINTS: Record<number, string> = {
   5: 'اختر صوتاً من أصوات Groq Orpheus السعودية الستة',
   6: 'أول جملة يسمعها المتصل — الأهم في انطباع المكالمة',
   7: 'معلومات شركتك: كل ما يحتاجه الوكيل للإجابة بدقة دون اختلاق',
-  8: 'راجع كل شيء ثم احفظ — بعدها تختبر الوكيل مباشرة من المتصفح',
+  8: 'ساعات العمل والسلوك خارجها وقواعد التصعيد — يقرأها المحرك في كل مكالمة',
+  9: 'راجع كل شيء ثم احفظ — بعدها تختبر الوكيل مباشرة من المتصفح',
 };
 
 const PERSONALITY_LABELS: Record<string, string> = {
@@ -478,6 +673,9 @@ function ReviewStep({ values, organizationName }: { values: AgentFormValues; org
     { label: 'الخدمات', value: values.profile.services || '—' },
     { label: 'الأسعار', value: values.profile.pricing || '—' },
     { label: 'عدد الأسئلة الشائعة', value: String(values.faqs.filter((f) => f.question && f.answer).length) },
+    { label: 'ساعات العمل', value: values.working_hours_enabled ? `مفعّلة (${Object.keys(values.working_hours_days || {}).length} أيام)` : 'غير محددة — يعمل دائماً' },
+    { label: 'السلوك خارج الدوام', value: { normal: 'يعمل كالمعتاد', message: 'رسالة فقط', transfer: 'رسالة ثم تحويل', voicemail: 'تسجيل رسالة' }[values.after_hours_mode] || '—' },
+    { label: 'قواعد التصعيد', value: String((values.escalation_rules || []).length) },
   ];
   return (
     <div>

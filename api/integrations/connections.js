@@ -9,7 +9,7 @@ import { PROVIDERS } from '../../engine/integrations/providers.js';
 import { assertSafeUrl, maskSecret } from '../../engine/integrations/ssrf.js';
 import { logIntegration } from '../../engine/integrations/sync-engine.js';
 
-const ALLOWED = ['google_sheets', 'excel_online', 'custom_api'];
+const ALLOWED = ['google_sheets', 'google_drive', 'google_calendar', 'excel_online', 'microsoft_calendar', 'hubspot', 'custom_api'];
 
 /** ما يعاد للعميل — بلا أسرار أبداً (قناع فقط). */
 function sanitize(c) {
@@ -57,6 +57,9 @@ export default withApi(async (req, res) => {
     if (!permissions.length) throw new ApiError(400, 'حدّد صلاحية واحدة على الأقل (قراءة/كتابة)');
 
     const config = body.config || {};
+    if (provider === 'hubspot' && !body.credentials?.access_token) {
+      throw new ApiError(400, 'HubSpot يتطلب رمز Private App (Access Token) — أضفه في بيانات الاعتماد');
+    }
     if (provider === 'custom_api') {
       if (!config.base_url) throw new ApiError(400, 'Base URL مطلوب');
       const guard = await assertSafeUrl(config.base_url);

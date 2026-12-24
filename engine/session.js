@@ -17,6 +17,9 @@ import { buildSystemPrompt } from './conversation.js';
 import { AudioPlaybackQueue } from './queue.js';
 import { CallTurnTaking, AudioSendLock, CALL_STATE, verifyBargeIn, looksIncomplete, isFillerUtterance } from './turntaking.js';
 import { describeEngine, COST_RATES } from './index.js';
+import { runLiveWorkflowTurn, triggerForCallSource } from './workflow-runtime.js';
+import { isWithinWorkingHours, getAfterHoursBehavior, evaluateEscalation } from './agent-lifecycle.js';
+import { searchKnowledge } from './rag.js';
 
 export class CallSession {
   constructor({ call, agent, organization, knowledge, providerSettings }) {
@@ -41,6 +44,7 @@ export class CallSession {
     this.turnCount = call.turn_count || 0;
     this.usageTotals = { stt_minutes: 0, tts_characters: 0, llm_tokens: 0, telephony_minutes: 0, cost: 0 };
     this.eventSeq = 0;
+    this.failedTurns = 0; // عدّاد الردود غير المجيبة لقاعدة التصعيد بعد تكرار الفشل
 
     // ===== آلة حالات واحدة لكل مكالمة — مصدر الحقيقة الوحيد =====
     // كل انتقال يمر عبر transition() ويسجل: القديمة، الجديدة، السبب، الوقت.
@@ -204,6 +208,8 @@ export class CallSession {
   async abortInFlight(reason, detail = {}) {
     const fsm = this.turnTaking;
     const previousTurnId = fsm.currentTurnId;
+    // إبطال الدور فوراً: حتى لو لم تُسجَّل الأداة بعد، نتيجتها لن تُنطق
+    fsm.cancelTurn(previousTurnId);
     fsm.transition(CALL_STATE.INTERRUPTED, reason);
 
     // (1) إيقاف الصوت الصادر فوراً
@@ -409,13 +415,115 @@ export class CallSession {
       confidence,
     });
 
-    // 3) LLM — نية + كيانات + رد
+    // 2.5) دورة حياة الوكيل: السلوك خارج ساعات العمل + قواعد التصعيد بالكلمات المفتاحية
+    let lifecycleReply = '';
+    let lifecycleAction = null;
+    let lifecycleEvent = null;
+    const afterHours = getAfterHoursBehavior(this.agent);
+    if (!isWithinWorkingHours(this.agent && this.agent.working_hours) && afterHours.mode !== 'normal') {
+      const fallback = afterHours.mode === 'transfer'
+        ? 'حالياً خارج ساعات العمل، بتحوّلك لموظف يخدمك.'
+        : afterHours.mode === 'voicemail'
+          ? 'حالياً خارج ساعات العمل، سجّل رسالتك وسيتواصل معك الفريق.'
+          : 'حالياً خارج ساعات العمل، يرجى التواصل معنا خلال ساعات الدوام.';
+      lifecycleReply = afterHours.message || fallback;
+      lifecycleAction = afterHours.mode === 'transfer'
+        ? { type: 'transfer', reason: 'خارج ساعات العمل', destination_number: afterHours.transfer_to }
+        : { type: 'after_hours', mode: afterHours.mode };
+      lifecycleEvent = { kind: 'after_hours', mode: afterHours.mode, message: lifecycleReply };
+    } else {
+      const keywordMatch = evaluateEscalation({ agent: this.agent, text: utterance });
+      if (keywordMatch && keywordMatch.rule.type === 'keyword') {
+        const rule = keywordMatch.rule;
+        lifecycleReply = rule.message || 'بتحوّلك لموظف مختص يساعدك.';
+        lifecycleAction = rule.action === 'transfer'
+          ? { type: 'transfer', reason: `قاعدة تصعيد: ${rule.id}`, destination_number: rule.destination }
+          : { type: 'escalation_message', rule_id: rule.id };
+        lifecycleEvent = { kind: 'escalation', rule_id: rule.id, type: 'keyword', action: rule.action };
+      }
+    }
+    if (lifecycleEvent) await this.addEvent('agent.lifecycle', lifecycleEvent);
+
+    // 3) سير العمل الحيّ (P2): إن وُجد مسار نشط يطابق القناة تُنفَّذ خطواته الحتمية
+    //    ويُستخدم نصه كرد؛ وإلا يكمل المسار الطبيعي (LLM + الأدوات) بلا تغيير.
+    //    (لا يُشغَّل إن تولّت دورة الحياة الرد: خارج ساعات العمل أو قاعدة تصعيد)
+    let workflowHandled = null;
+    if (!lifecycleReply) {
+      try {
+        workflowHandled = await runLiveWorkflowTurn({
+          organizationId: this.call.organization_id,
+          agentId: this.agent?.id || this.call.agent_id || null,
+          trigger: triggerForCallSource(this.call.source),
+          text: utterance,
+          input: { caller_number: this.call.caller_number || null },
+          context: { call_id: this.call.id, channel: this.call.source || 'phone' },
+          callId: this.call.id,
+        });
+      } catch (wfErr) {
+        console.error('[engine:workflow] live turn failed:', wfErr && wfErr.message);
+      }
+    }
+
+    // 3-أ) LLM — نية + كيانات + رد (يُتخطى إن أجاب سير العمل)
+    let intent = null;
+    let entities = null;
+    let trimmedReply = '';
     const history = await this.getHistory();
-    const intent = await this.llm.classify_intent(utterance);
-    const entities = await this.llm.extract_entities(utterance);
+    if (workflowHandled && workflowHandled.handled && workflowHandled.reply) {
+      trimmedReply = workflowHandled.reply;
+      await this.addEvent('workflow.executed', {
+        workflow_id: workflowHandled.workflow_id,
+        workflow_name: workflowHandled.workflow_name,
+        status: workflowHandled.status,
+        run_id: workflowHandled.run_id || null,
+        transferred: Boolean(workflowHandled.transferred),
+        waited_for: workflowHandled.waiting_for || null,
+        steps: (workflowHandled.steps || []).map((s) => ({ id: s.id, type: s.type })),
+      });
+      if (workflowHandled.transferred) await this.persistCall({ transfer_requested: true });
+    } else if (lifecycleReply) {
+      // دورة الحياة تولّت الرد (خارج ساعات العمل أو قاعدة تصعيد) — بلا LLM
+      trimmedReply = lifecycleReply;
+    } else {
+    intent = await this.llm.classify_intent(utterance);
+    entities = await this.llm.extract_entities(utterance);
     await this.addEvent('llm.intent_classified', { intent, text: utterance.slice(0, 120) });
     if (entities && Object.keys(entities).length) {
       await this.addEvent('llm.entities_extracted', { entities });
+    }
+
+    // قاعدة تصعيد بالنية (intent) — تُطبَّق قبل توليد الرد
+    const intentMatch = evaluateEscalation({ agent: this.agent, intent });
+    if (intentMatch && intentMatch.rule.type === 'intent') {
+      const rule = intentMatch.rule;
+      lifecycleReply = rule.message || 'بتحوّلك لموظف مختص يساعدك.';
+      lifecycleAction = rule.action === 'transfer'
+        ? { type: 'transfer', reason: `قاعدة تصعيد: ${rule.id}`, destination_number: rule.destination }
+        : { type: 'escalation_message', rule_id: rule.id };
+      await this.addEvent('agent.lifecycle', { kind: 'escalation', rule_id: rule.id, type: 'intent', action: rule.action, intent });
+    }
+
+    // RAG: استرجاع أفضل المقاطع صلةً بكلام المتصل وحقنها في تعليمات هذه الدورة فقط
+    let turnKnowledge = this.knowledge;
+    let turnPrompt = this.systemPrompt;
+    if (!lifecycleReply) {
+      try {
+        const snippets = await searchKnowledge({
+          organizationId: this.call.organization_id,
+          agentId: this.agent?.id || this.call.agent_id || null,
+          query: utterance,
+          limit: 4,
+        });
+        if (snippets.length) {
+          turnKnowledge = { ...this.knowledge, retrieved: snippets };
+          turnPrompt = buildSystemPrompt({ agent: this.agent, organization: this.organization, knowledge: turnKnowledge });
+          await this.addEvent('knowledge.retrieved', {
+            snippets: snippets.map((s) => ({ document_id: s.document_id, title: s.title, score: s.score, method: s.method })),
+          });
+        }
+      } catch (ragErr) {
+        console.warn('[engine:rag] retrieval failed:', ragErr && ragErr.message);
+      }
     }
 
     // AbortController مسجل مركزياً — abortInFlight() يجهض التوليد الجاري فور المقاطعة
@@ -423,11 +531,11 @@ export class CallSession {
     this.currentAbort = abortController;
     let reply;
     try {
-      reply = await this.llm.generate_response({
-        systemPrompt: this.systemPrompt,
+      reply = lifecycleReply || await this.llm.generate_response({
+        systemPrompt: turnPrompt,
         messages: history,
         agent: this.agent,
-        knowledge: this.knowledge,
+        knowledge: turnKnowledge,
         intent,
         entities,
         signal: abortController.signal,
@@ -446,7 +554,23 @@ export class CallSession {
       await this.addEvent('response.dropped_stale', { turn_id: turnId, current_turn_id: this.turnTaking.currentTurnId, reason: 'turn_id قديم' });
       return { dropped: true, reason: 'stale', state: this.turnTaking.state, reply: null, chunks: [] };
     }
-    let trimmedReply = String(reply || '').trim() || 'ما وصلني رد واضح، تحب تعيد سؤالك؟';
+    trimmedReply = String(reply || '').trim() || 'ما وصلني رد واضح، تحب تعيد سؤالك؟';
+
+    // قاعدة تصعيد بعد تكرار الردود غير المجيبة
+    const unanswered = intent === 'unknown' || /ما عندي|ما توفر|ما أعرف|ما لقيت|ما وصلني/.test(trimmedReply);
+    this.failedTurns = unanswered ? this.failedTurns + 1 : 0;
+    if (!lifecycleAction) {
+      const failMatch = evaluateEscalation({ agent: this.agent, failedTurns: this.failedTurns });
+      if (failMatch && failMatch.rule.type === 'repeated_failures') {
+        const rule = failMatch.rule;
+        trimmedReply = rule.message || 'بتحوّلك لموظف مختص يساعدك.';
+        lifecycleAction = rule.action === 'transfer'
+          ? { type: 'transfer', reason: `قاعدة تصعيد: ${rule.id}`, destination_number: rule.destination }
+          : { type: 'escalation_message', rule_id: rule.id };
+        await this.addEvent('agent.lifecycle', { kind: 'escalation', rule_id: rule.id, type: 'repeated_failures', action: rule.action, failed_turns: this.failedTurns });
+        this.failedTurns = 0;
+      }
+    }
 
     // 3.5) Tool Calling حقيقي — إن كانت نية الحجز والبيانات مكتملة، نفّذ الحجز واحفظه فعلياً
     let toolResult = null;
@@ -528,6 +652,7 @@ export class CallSession {
         await this.addEvent('extension.tool_called', { tool: 'book_appointment', ok: false, code: resolved.code, message: (resolved.message || '').slice(0, 100) });
       }
     }
+    }
 
     // 4) Response Chunker
     const chunks = splitIntoSentences(trimmedReply, 200);
@@ -590,6 +715,13 @@ export class CallSession {
 
     // 6) إجراءات مقترحة (تحويل لموظف)
     const actions = [];
+    if (workflowHandled && workflowHandled.transferred) {
+      actions.push({
+        type: 'transfer',
+        reason: workflowHandled.reason || 'تم طلب موظف بشري عبر مسار العمل',
+        workflow_id: workflowHandled.workflow_id || null,
+      });
+    }
     if (intent === 'transfer' || intent === 'complaint') {
       const { data: dest } = await supabase
         .from('transfer_destinations')
@@ -607,6 +739,31 @@ export class CallSession {
           strategy: dest.strategy,
           reason: intent === 'complaint' ? 'شكوى تتطلب تدخل بشري' : 'طلب المتصل التحويل لموظف',
         });
+      }
+    }
+    // إجراء دورة الحياة: تحويل (خارج ساعات العمل/تصعيد) أو رسالة فقط
+    if (lifecycleAction) {
+      if (lifecycleAction.type === 'transfer') {
+        let destQuery = supabase
+          .from('transfer_destinations')
+          .select('*')
+          .eq('organization_id', this.call.organization_id)
+          .eq('is_authorized', true);
+        if (lifecycleAction.destination_number) {
+          destQuery = destQuery.or(`number.eq.${lifecycleAction.destination_number},id.eq.${lifecycleAction.destination_number}`);
+        }
+        const { data: destRows } = await destQuery.limit(1);
+        const dest = Array.isArray(destRows) ? destRows[0] : destRows;
+        if (dest) {
+          actions.push({
+            type: 'transfer', destination_id: dest.id, label: dest.label, number: dest.number,
+            strategy: dest.strategy, reason: lifecycleAction.reason || 'تصعيد',
+          });
+        } else {
+          actions.push({ type: 'transfer', reason: lifecycleAction.reason || 'تصعيد', destination_number: lifecycleAction.destination_number || null });
+        }
+      } else {
+        actions.push({ ...lifecycleAction });
       }
     }
 
@@ -649,6 +806,7 @@ export class CallSession {
       pending_sentences: this.queue.pendingCount,
       token_cancelled: token.isCancelled,
       actions,
+      lifecycle_event: lifecycleEvent,
       engine: { mode: this.llm.lastError ? 'partial' : /simulated/i.test(String(this.llm.name)) ? 'simulation' : 'production' },
     };
   }

@@ -1,9 +1,11 @@
 import { Room, RoomEvent, Track, type RemoteTrack } from 'livekit-client';
+import { authHeaders } from './api';
 
 export interface LiveKitCallOptions {
   apiBase?: string;
   roomName: string;
   identity: string;
+  organizationId: string;
   onState?: (state: string) => void;
   onError?: (msg: string) => void;
 }
@@ -16,10 +18,17 @@ export class LiveKitCall {
 
   async connect(): Promise<void> {
     const apiBase = this.opts.apiBase || '';
+    // الرمز يتطلب جلسة عضوية في الشركة — الغرفة مقيدة باسمها لهذه الشركة فقط
     const res = await fetch(`${apiBase}/api/livekit/token`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ roomName: this.opts.roomName, identity: this.opts.identity, canPublish: true, canSubscribe: true }),
+      headers: { 'Content-Type': 'application/json', ...(await authHeaders()) },
+      body: JSON.stringify({
+        roomName: this.opts.roomName,
+        identity: this.opts.identity,
+        organization_id: this.opts.organizationId,
+        canPublish: true,
+        canSubscribe: true,
+      }),
     });
     const data = await res.json();
     if (!res.ok) throw new Error(data.error || 'تعذر الحصول على رمز LiveKit');

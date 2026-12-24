@@ -3,9 +3,9 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { motion } from 'framer-motion';
 import {
   Activity, BarChart3, CalendarCheck, CheckCircle2, Clock, Coins, Hospital, Inbox, LayoutGrid, Loader2, MapPin,
-  MessageCircle, PhoneCall, Plus, Rows3, ShieldCheck, Sparkles, Stethoscope, Trash2, UserRound, Users, Wrench,
+  MessageCircle, PhoneCall, Plus, Rows3, ShieldCheck, Stethoscope, Trash2, UserRound, Users, Wrench,
 } from 'lucide-react';
-import { useNavigate } from 'react-router-dom';
+import { Navigate, useNavigate } from 'react-router-dom';
 import { api } from '../../lib/api';
 import { useOrg } from '../../contexts/OrgContext';
 import { Badge, Button, Card, CardHeader, EmptyState, Field, Input, Modal, Select, Skeleton } from '../../components/ui';
@@ -60,12 +60,14 @@ export default function ClinicWorkspace() {
     queryKey: ['clinic-workspace', orgId],
     queryFn: () => api<any>(`/api/clinic?view=workspace&organization_id=${orgId}`),
     enabled: !!orgId,
+    refetchInterval: 15000,
   });
 
   const { data: ovData } = useQuery({
     queryKey: ['clinic-overview', orgId],
     queryFn: () => api<any>(`/api/clinic-overview?organization_id=${orgId}`),
     enabled: !!orgId,
+    refetchInterval: 15000,
   });
 
   const invalidate = () => { qc.invalidateQueries({ queryKey: ['clinic-workspace', orgId] }); qc.invalidateQueries({ queryKey: ['clinic-overview', orgId] }); };
@@ -84,19 +86,8 @@ export default function ClinicWorkspace() {
   const OV = ovData?.overview;
   const AN = ovData?.analytics;
 
-  if (!clinic) {
-    return (
-      <div className="p-6">
-        <PageHeader title="مساحة عمل العيادات" description="لم تُنشأ عيادة مهيكلة لهذه الشركة بعد" />
-        <EmptyState
-          icon={<Hospital className="h-8 w-8" />}
-          title="ابدأ بمعالج إعداد العيادة"
-          description="7 خطوات: معلومات العيادة، الفروع وساعات العمل، الأطباء، الخدمات والأسعار، التأمين، صلاحيات الوكيل، ثم التشغيل. يُحفظ تلقائياً ويمكن استكماله لاحقاً."
-          action={<Button onClick={() => navigate('/app/clinic/setup')} icon={<Sparkles className="h-4 w-4" />}>فتح معالج الإعداد</Button>}
-        />
-      </div>
-    );
-  }
+  /* بلا عيادة مهيكلة: مساحة العمل تفتح المعالج مباشرة (الخطوة 1) — بلا شاشة فارغة */
+  if (!clinic) return <Navigate to="/app/clinic/setup" replace />;
 
   const upcoming = (S.appointments || []).filter((a: any) => ['confirmed', 'pending'].includes(a.status) && new Date(a.starts_at) >= new Date());
 

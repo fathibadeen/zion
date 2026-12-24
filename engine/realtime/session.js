@@ -130,8 +130,9 @@ export class RealtimeSession {
 }
 
 export class RealtimeSessionRegistry {
-  constructor({ ttlMs = 30 * 60 * 1000, now = () => Date.now(), log } = {}) {
+  constructor({ ttlMs = 30 * 60 * 1000, maxSessions = 250, now = () => Date.now(), log } = {}) {
     this.ttlMs = ttlMs;
+    this.maxSessions = Math.max(1, Number(maxSessions) || 250);
     this.now = now;
     this.log = log;
     this.sessions = new Map();
@@ -139,6 +140,13 @@ export class RealtimeSessionRegistry {
 
   open({ organizationId, conversationId, agentId, channel = 'browser' } = {}) {
     if (!organizationId) throw new Error('organizationId مطلوب لعزل الجلسة');
+    // سقف صلب للذاكرة داخل Worker: نظّف المنتهي أولاً ثم أزل الأقدم إن لزم
+    if (this.sessions.size >= this.maxSessions) this.sweep();
+    while (this.sessions.size >= this.maxSessions) {
+      const oldest = this.sessions.keys().next().value;
+      if (oldest === undefined) break;
+      this.sessions.delete(oldest);
+    }
     const session = new RealtimeSession({ organizationId, conversationId, agentId, channel, ttlMs: this.ttlMs, now: this.now, log: this.log });
     this.sessions.set(session.sessionId, session);
     return session;

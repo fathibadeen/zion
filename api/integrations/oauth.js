@@ -22,6 +22,8 @@
 import { randomBytes } from 'node:crypto';
 import supabase from '../db-client.js';
 import { requireUser, requireMembership, ApiError } from '../../engine/api-helpers.js';
+import { applyCors } from '../../engine/cors.js';
+import { enforceRateLimit } from '../../engine/api-rate-limit.js';
 import { encryptSecret } from '../../engine/admin-auth.js';
 import { PROVIDERS } from '../../engine/integrations/providers.js';
 import { logIntegration } from '../../engine/integrations/sync-engine.js';
@@ -32,17 +34,32 @@ const FRONTEND_ORIGIN = process.env.SAWTI_FRONTEND_ORIGIN || 'https://sawti-voic
 
 /* ---------- المعرفات القانونية الموحّدة عبر الواجهة والخادم والقاعدة ---------- */
 /** المعرف القانوني المعتمد للمنصة. */
-export const CANONICAL_PROVIDERS = { GOOGLE: 'google_sheets', MICROSOFT_EXCEL: 'microsoft_excel' };
+export const CANONICAL_PROVIDERS = {
+  GOOGLE: 'google_sheets',
+  GOOGLE_DRIVE: 'google_drive',
+  GOOGLE_CALENDAR: 'google_calendar',
+  MICROSOFT_EXCEL: 'microsoft_excel',
+  MICROSOFT_CALENDAR: 'microsoft_calendar',
+};
 
 /** أسماء بديلة مقبولة من الواجهة/النظام القديم → المعرف القانوني (لا يُقبل غيرها). */
 const PROVIDER_ALIASES = {
   google_sheets: CANONICAL_PROVIDERS.GOOGLE,
   'google-sheets': CANONICAL_PROVIDERS.GOOGLE,
   sheets: CANONICAL_PROVIDERS.GOOGLE,
+  google_drive: CANONICAL_PROVIDERS.GOOGLE_DRIVE,
+  'google-drive': CANONICAL_PROVIDERS.GOOGLE_DRIVE,
+  drive: CANONICAL_PROVIDERS.GOOGLE_DRIVE,
+  google_calendar: CANONICAL_PROVIDERS.GOOGLE_CALENDAR,
+  'google-calendar': CANONICAL_PROVIDERS.GOOGLE_CALENDAR,
+  gcal: CANONICAL_PROVIDERS.GOOGLE_CALENDAR,
   microsoft_excel: CANONICAL_PROVIDERS.MICROSOFT_EXCEL,
   ms_excel: CANONICAL_PROVIDERS.MICROSOFT_EXCEL,
   excel_online: CANONICAL_PROVIDERS.MICROSOFT_EXCEL, // اسم سابق — قيد التوافق فقط
   'microsoft-excel': CANONICAL_PROVIDERS.MICROSOFT_EXCEL,
+  microsoft_calendar: CANONICAL_PROVIDERS.MICROSOFT_CALENDAR,
+  'microsoft-calendar': CANONICAL_PROVIDERS.MICROSOFT_CALENDAR,
+  outlook_calendar: CANONICAL_PROVIDERS.MICROSOFT_CALENDAR,
 };
 
 /** توحيد معرّف المزوّد — يعيد المعرف القانوني أو null (لا تبديل صامت أبداً). */
@@ -53,17 +70,21 @@ export function canonicalProvider(raw) {
 
 /** مفتاح عميل المزوّد في محرك التكاملات (لا يغيّر المعرّف المخزن في الاتصالات). */
 function engineKey(canonical) {
-  return canonical === CANONICAL_PROVIDERS.GOOGLE ? 'google_sheets' : 'excel_online';
+  if (canonical === CANONICAL_PROVIDERS.GOOGLE) return 'google_sheets';
+  if (canonical === CANONICAL_PROVIDERS.MICROSOFT_EXCEL) return 'excel_online';
+  return canonical;
 }
 
 /** تبويب الواجهة المناسب لكل معرف قانوني. */
 function frontendTab(canonical) {
-  return canonical === CANONICAL_PROVIDERS.GOOGLE ? 'google_sheets' : 'excel_online';
+  if (canonical === CANONICAL_PROVIDERS.GOOGLE) return 'google_sheets';
+  if (canonical === CANONICAL_PROVIDERS.MICROSOFT_EXCEL) return 'excel_online';
+  return canonical;
 }
 
 /** بيانات تطبيق المزوّد — لا تُرجع أبداً للعميل. */
 async function getClientSettings(canonical) {
-  const keys = canonical === CANONICAL_PROVIDERS.GOOGLE
+  const keys = String(canonical).startsWith('google_')
     ? ['google_oauth_client_id', 'google_oauth_client_secret']
     : ['microsoft_oauth_client_id', 'microsoft_oauth_client_secret'];
   const { data } = await supabase.from('platform_settings').select('key, value').in('key', keys);
@@ -133,10 +154,9 @@ async function consumeState(state) {
 }
 
 export default async function handler(req, res) {
-  res.setHeader('Access-Control-Allow-Origin', '*');
-  res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS');
-  res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
+  applyCors(req, res);
   if (req.method === 'OPTIONS') return res.status(204).end();
+  enforceRateLimit(req, { scope: 'oauth', limit: 30, windowMs: 60_000 });
 
   try {
     const queryProvider = String(req.query.provider || (req.body && req.body.provider) || '');
@@ -170,9 +190,7 @@ export default async function handler(req, res) {
       const key = engineKey(canonical);
       let token;
       try {
-        token = canonical === CANONICAL_PROVIDERS.GOOGLE
-          ? await PROVIDERS.google_sheets.client.exchangeCode({ code, clientId: settings.clientId, clientSecret: settings.clientSecret, redirectUri: redirectUri(req) })
-          : await PROVIDERS.excel_online.client.exchangeCode({ code, clientId: settings.clientId, clientSecret: settings.clientSecret, redirectUri: redirectUri(req) });
+        token = await PROVIDERS[key].client.exchangeCode({ code, clientId: settings.clientId, clientSecret: settings.clientSecret, redirectUri: redirectUri(req) });
       } catch (err) {
         await logIntegration(supabase, { organizationId: txn.organizationId, connectionId: txn.connectionId, level: 'error', event: 'oauth.exchange_failed', detail: { provider: canonical, error: String(err.message).slice(0, 160) } });
         return redirectToFrontend(res, { ok: false, canonical, message: `فشل تبادل رمز التفويض مع ${PROVIDERS[key].label}: ${String(err.message).slice(0, 120)}` });
@@ -254,15 +272,16 @@ export default async function handler(req, res) {
     });
     if (stateErr) throw new ApiError(500, 'تعذر بدء معاملة التفويض: ' + stateErr.message);
 
-    const authUrl = canonical === CANONICAL_PROVIDERS.GOOGLE
-      ? `${PROVIDERS.google_sheets.client.OAUTH_AUTH}?${new URLSearchParams({
-          client_id: settings.clientId, redirect_uri: uri, response_type: 'code',
-          access_type: 'offline', prompt: 'consent', scope: PROVIDERS.google_sheets.client.SCOPES, state,
-        }).toString()}`
-      : `${PROVIDERS.excel_online.client.OAUTH_AUTH}?${new URLSearchParams({
-          client_id: settings.clientId, redirect_uri: uri, response_type: 'code',
-          scope: PROVIDERS.excel_online.client.SCOPES, state,
-        }).toString()}`;
+    const client = PROVIDERS[key].client;
+    const authParams = new URLSearchParams({
+      client_id: settings.clientId, redirect_uri: uri, response_type: 'code',
+      scope: client.SCOPES, state,
+    });
+    if (String(canonical).startsWith('google_')) {
+      authParams.set('access_type', 'offline');
+      authParams.set('prompt', 'consent');
+    }
+    const authUrl = `${client.OAUTH_AUTH}?${authParams.toString()}`;
     return res.status(200).json({ ok: true, provider: canonical, auth_url: authUrl, state_expires_in_minutes: STATE_TTL_MS / 60000 });
   } catch (err) {
     const status = err && err.statusCode ? err.statusCode : 500;

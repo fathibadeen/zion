@@ -28,11 +28,17 @@ export async function api<T>(path: string, opts: ApiOptions = {}): Promise<T> {
   if (opts.orgId) {
     url += (path.includes('?') ? '&' : '?') + 'organization_id=' + encodeURIComponent(opts.orgId);
   }
-  const res = await fetch(url, {
-    method: opts.method || 'GET',
-    headers,
-    body: opts.body !== undefined ? JSON.stringify(opts.body) : undefined,
-  });
+  let res: Response;
+  try {
+    res = await fetch(url, {
+      method: opts.method || 'GET',
+      headers,
+      body: opts.body !== undefined ? JSON.stringify(opts.body) : undefined,
+      signal: typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function' ? AbortSignal.timeout(45_000) : undefined,
+    });
+  } catch {
+    throw new ApiRequestError(0, 'تعذّر الوصول إلى الخادم. تحقق من اتصالك ثم أعد المحاولة.');
+  }
   let payload: unknown = {};
   try {
     payload = await res.json();
@@ -40,7 +46,12 @@ export async function api<T>(path: string, opts: ApiOptions = {}): Promise<T> {
     payload = {};
   }
   if (!res.ok) {
-    const message = (payload as { error?: string })?.error || `فشل الطلب (${res.status})`;
+    const body = payload as { error?: string; request_id?: string };
+    const fallback = res.status >= 500
+      ? 'الخدمة غير متاحة مؤقتاً. أعد المحاولة بعد قليل.'
+      : `فشل الطلب (${res.status})`;
+    let message = body?.error || fallback;
+    if (body?.request_id) message += ` (رقم التتبع: ${body.request_id})`;
     throw new ApiRequestError(res.status, message);
   }
   return payload as T;

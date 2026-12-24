@@ -96,6 +96,8 @@ export class CallTurnTaking {
   constructor({ state, turnId, onEvent, echoThreshold = 0.5, echoWindowMs = 300 } = {}) {
     this.state = state && Object.values(CALL_STATE).includes(state) ? state : CALL_STATE.LISTENING;
     this.turnId = Number.isFinite(turnId) ? turnId : 0;
+    // معرّفات الأدوار التي أُلغيت بمقاطعة — نتيجتها لا تُنطق حتى لو لم تكن الأداة مسجلة بعد
+    this.cancelledTurnIds = new Set();
     this.onEvent = typeof onEvent === 'function' ? onEvent : () => {};
     this.echoThreshold = echoThreshold;
     this.echoWindowMs = echoWindowMs;
@@ -164,7 +166,18 @@ export class CallTurnTaking {
     this.turnId += 1;
     return this.turnId;
   }
-  isStale(turnId) { return Number(turnId) !== this.turnId; }
+  isStale(turnId) {
+    const id = Number(turnId);
+    return id !== this.turnId || this.cancelledTurnIds.has(id);
+  }
+  /** إبطال دور جارٍ بمقاطعة: أي نتيجة تصل بعده تُعتبر قديمة ولا تُنطق. */
+  cancelTurn(turnId = this.turnId) {
+    this.cancelledTurnIds.add(Number(turnId));
+    if (this.cancelledTurnIds.size > 50) {
+      const oldest = this.cancelledTurnIds.values().next().value;
+      this.cancelledTurnIds.delete(oldest);
+    }
+  }
   get currentTurnId() { return this.turnId; }
 
   /* --------------------- زمن الاستجابة (Latency) --------------------- */

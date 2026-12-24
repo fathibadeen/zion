@@ -3,13 +3,13 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { motion } from 'framer-motion';
 import {
   ArrowLeft, ArrowRight, BadgeCheck, Building2, CalendarCheck, CheckCircle2, Clock,
-  Coins, HeartPulse, Hospital, Loader2, MapPin, Save, ShieldCheck, Sparkles, Stethoscope,
-  UserRound, Users,
+  Coins, HeartPulse, Hospital, Loader2, MapPin, Plus, Save, ShieldCheck, Sparkles, Stethoscope,
+  Trash2, UserRound, Users,
 } from 'lucide-react';
 import { useNavigate } from 'react-router-dom';
 import { api } from '../../lib/api';
 import { useOrg } from '../../contexts/OrgContext';
-import { Badge, Button, Field, Input, Select, Skeleton, Switch } from '../../components/ui';
+import { Badge, Button, Field, Input, Select, Skeleton, Switch, Textarea } from '../../components/ui';
 import { ErrorState, PageHeader } from '../../components/bits';
 
 /* ═══ معالج إعداد العيادة (§6) — 7 خطوات، حفظ تلقائي، استكمال لاحق، رجوع، معاينة قبل التفعيل ═══ */
@@ -39,6 +39,23 @@ const PERMISSION_LABELS: Record<string, string> = {
 
 const HOURS_PRESET = { sun: { from: '09:00', to: '21:00' }, mon: { from: '09:00', to: '21:00' }, tue: { from: '09:00', to: '21:00' }, wed: { from: '09:00', to: '21:00' }, thu: { from: '09:00', to: '21:00' }, fri: { from: '16:00', to: '21:00' }, sat: { from: '10:00', to: '20:00' } };
 
+/* دورة حياة الوكيل — نفس الحقول التي يقرأها المحرك (engine/agent-lifecycle.js) ويحرّرها منشئ الوكيل */
+const LIFECYCLE_DAYS = [
+  { key: 'sun', label: 'الأحد' }, { key: 'mon', label: 'الاثنين' }, { key: 'tue', label: 'الثلاثاء' },
+  { key: 'wed', label: 'الأربعاء' }, { key: 'thu', label: 'الخميس' }, { key: 'fri', label: 'الجمعة' },
+  { key: 'sat', label: 'السبت' },
+];
+
+type EscalationRuleDraft = {
+  type: 'keyword' | 'intent' | 'repeated_failures';
+  keywords: string;
+  intents: string;
+  after_failures: number;
+  action: 'transfer' | 'message';
+  message: string;
+  destination: string;
+};
+
 export default function ClinicWizard() {
   const navigate = useNavigate();
   const { activeOrg } = useOrg();
@@ -61,6 +78,13 @@ export default function ClinicWizard() {
   const [insurers, setInsurers] = useState<any[]>([]);
   const [permissions, setPermissions] = useState<any>(DEFAULT_PERMISSIONS);
   const [loaded, setLoaded] = useState(false);
+  const [workingHoursEnabled, setWorkingHoursEnabled] = useState(false);
+  const [workingHoursTimezone, setWorkingHoursTimezone] = useState('Asia/Riyadh');
+  const [workingHoursDays, setWorkingHoursDays] = useState<Record<string, { start: string; end: string }[]>>({});
+  const [afterHoursMode, setAfterHoursMode] = useState<'normal' | 'message' | 'transfer' | 'voicemail'>('normal');
+  const [afterHoursMessage, setAfterHoursMessage] = useState('');
+  const [afterHoursTransferTo, setAfterHoursTransferTo] = useState('');
+  const [escalationRules, setEscalationRules] = useState<EscalationRuleDraft[]>([]);
 
   if (data && !loaded) {
     setLoaded(true);
@@ -74,6 +98,29 @@ export default function ClinicWizard() {
       setDoctors((data.doctors || []).map((d: any) => ({ id: d.id, name: d.name, title: d.title, specialty: d.specialty, subspecialty: d.subspecialty, bio: d.bio, branch_id: d.branch_id, bookable: d.bookable })));
       setServices((data.services || []).map((s: any) => ({ id: s.id, department: s.department, name: s.name, description: s.description, duration_minutes: s.duration_minutes, price: s.price, price_type: s.price_type, booking_conditions: s.booking_conditions })));
       setInsurers((data.insurers || []).map((i: any) => ({ id: i.id, name: i.name, approval_required: i.approval_required, conditions: i.conditions, notes: i.notes })));
+    }
+    const a = data.agent;
+    if (a) {
+      setWorkingHoursEnabled(Boolean(a.working_hours?.enabled));
+      setWorkingHoursTimezone(a.working_hours?.timezone || 'Asia/Riyadh');
+      const days: Record<string, { start: string; end: string }[]> = {};
+      for (const d of LIFECYCLE_DAYS) {
+        const r = a.working_hours?.days?.[d.key]?.[0];
+        if (r) days[d.key] = [{ start: r.start || r.from || '', end: r.end || r.to || '' }];
+      }
+      setWorkingHoursDays(days);
+      setAfterHoursMode(a.after_hours_behavior?.mode || 'normal');
+      setAfterHoursMessage(a.after_hours_behavior?.message || '');
+      setAfterHoursTransferTo(a.after_hours_behavior?.transfer_to || '');
+      setEscalationRules((a.escalation_rules || []).map((r: any) => ({
+        type: r.type || 'keyword',
+        keywords: Array.isArray(r.keywords) ? r.keywords.join('، ') : (r.keywords || ''),
+        intents: Array.isArray(r.intents) ? r.intents.join(', ') : (r.intents || ''),
+        after_failures: r.after_failures || 2,
+        action: r.action || 'transfer',
+        message: r.message || '',
+        destination: r.destination || '',
+      })));
     }
   }
 
@@ -97,7 +144,24 @@ export default function ClinicWizard() {
     if (step === 3) payload.doctors = doctors;
     if (step === 4) payload.services = services;
     if (step === 5) payload.insurers = insurers;
-    if (step === 6) payload.permissions = permissions;
+    if (step === 6) {
+      payload.permissions = permissions;
+      // دورة حياة الوكيل تُرسل مع خطوة الوكيل وتُحفظ على الوكيل المرتبط بالعيادة (إن وُجد)
+      if (data?.agent) {
+        payload.agent_lifecycle = {
+          working_hours: workingHoursEnabled
+            ? { enabled: true, timezone: workingHoursTimezone || 'Asia/Riyadh', days: workingHoursDays }
+            : null,
+          after_hours_behavior: afterHoursMode === 'normal'
+            ? null
+            : { mode: afterHoursMode, message: afterHoursMessage, transfer_to: afterHoursTransferTo || null },
+          escalation_rules: escalationRules.map((r, i) => ({
+            id: 'rule_' + (i + 1), enabled: true, type: r.type, keywords: r.keywords, intents: r.intents,
+            after_failures: r.after_failures, action: r.action, message: r.message, destination: r.destination || null,
+          })),
+        };
+      }
+    }
     if (step === 7 || targetStep === 7) payload.activate = true;
     return payload;
   };
@@ -264,6 +328,139 @@ export default function ClinicWizard() {
                 <Switch checked={!!permissions[k]} onChange={(v: any) => setPermissions({ ...permissions, [k]: v })} />
               </div>
             ))}
+
+            {/* دورة حياة الوكيل — تُحفظ على الوكيل المرتبط بالعيادة ويقرأها المحرك */}
+            <div className="mt-5 space-y-3 border-t border-border pt-4">
+              <div className="flex flex-wrap items-center gap-2">
+                <Clock className="h-4 w-4 text-primary" />
+                <h3 className="text-[13px] font-bold">دورة حياة الوكيل</h3>
+                {data?.agent
+                  ? <span className="ms-auto rounded-full border border-border bg-surface-2 px-2.5 py-0.5 text-[10.5px] text-text-secondary">الوكيل: {data.agent.name}</span>
+                  : null}
+              </div>
+              {!data?.agent ? (
+                <p className="rounded-lg bg-warning/10 px-3 py-2 text-[11.5px] text-text-secondary">
+                  لا يوجد وكيل مرتبط بهذه العيادة بعد. طبّق قالب العيادة أو أنشئ وكيلاً، ثم أعد فتح المعالج لضبط ساعات العمل والسلوك خارج الدوام وقواعد التصعيد.
+                </p>
+              ) : (
+                <>
+                  <div className="rounded-xl border border-border bg-surface-2 p-3">
+                    <div className="flex items-center justify-between gap-2">
+                      <div>
+                        <p className="text-[12px] font-semibold">ساعات عمل الوكيل</p>
+                        <p className="text-[10.5px] text-text-muted">خارجها يتبع الوكيل السلوك البديل أدناه — بتوقيت {workingHoursTimezone || 'Asia/Riyadh'}</p>
+                      </div>
+                      <Switch checked={workingHoursEnabled} onChange={(v: any) => setWorkingHoursEnabled(v)} />
+                    </div>
+                    {workingHoursEnabled && (
+                      <div className="mt-3 space-y-2">
+                        <Field label="المنطقة الزمنية"><Input dir="ltr" value={workingHoursTimezone} onChange={(e: any) => setWorkingHoursTimezone(e.target.value)} placeholder="Asia/Riyadh" /></Field>
+                        {LIFECYCLE_DAYS.map((d) => {
+                          const range = workingHoursDays[d.key]?.[0];
+                          const setRange = (patch: { start?: string; end?: string } | null) => {
+                            setWorkingHoursDays((prev) => {
+                              const next = { ...prev };
+                              if (!patch) { delete next[d.key]; return next; }
+                              next[d.key] = [{ start: patch.start ?? range?.start ?? '', end: patch.end ?? range?.end ?? '' }];
+                              return next;
+                            });
+                          };
+                          return (
+                            <div key={d.key} className="flex items-center gap-2">
+                              <span className="w-16 text-[11.5px] text-text-secondary">{d.label}</span>
+                              <Input type="time" value={range?.start || ''} onChange={(e: any) => setRange({ start: e.target.value || '', end: range?.end || '18:00' })} className="w-28" />
+                              <span className="text-text-muted">—</span>
+                              <Input type="time" value={range?.end || ''} onChange={(e: any) => setRange({ start: range?.start || '09:00', end: e.target.value || '' })} className="w-28" />
+                              {range && (
+                                <button type="button" onClick={() => setRange(null)} className="text-text-secondary transition hover:text-danger" aria-label="مسح اليوم">
+                                  <Trash2 className="h-4 w-4" />
+                                </button>
+                              )}
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
+
+                  <div className="rounded-xl border border-border bg-surface-2 p-3 space-y-2">
+                    <p className="text-[12px] font-semibold">السلوك خارج ساعات العمل</p>
+                    <Field label="الوضع">
+                      <Select value={afterHoursMode} onChange={(e: any) => setAfterHoursMode(e.target.value)}>
+                        <option value="normal">يعمل كالمعتاد (بلا تغيير)</option>
+                        <option value="message">رسالة فقط</option>
+                        <option value="transfer">رسالة ثم تحويل لموظف</option>
+                        <option value="voicemail">رسالة تسجيل رسالة</option>
+                      </Select>
+                    </Field>
+                    {afterHoursMode !== 'normal' && (
+                      <>
+                        <Field label="نص الرسالة" hint="اتركه فارغاً لاستخدام الرسالة الافتراضية">
+                          <Textarea value={afterHoursMessage} onChange={(e: any) => setAfterHoursMessage(e.target.value)} placeholder="حالياً خارج ساعات العمل، يرجى التواصل معنا خلال ساعات الدوام." />
+                        </Field>
+                        {afterHoursMode === 'transfer' && (
+                          <Field label="رقم جهة التحويل (اختياري)" hint="من أرقام التحويل المصرح بها">
+                            <Input dir="ltr" value={afterHoursTransferTo} onChange={(e: any) => setAfterHoursTransferTo(e.target.value)} placeholder="0555123456" />
+                          </Field>
+                        )}
+                      </>
+                    )}
+                  </div>
+
+                  <div className="rounded-xl border border-border bg-surface-2 p-3">
+                    <div className="mb-2 flex items-center justify-between gap-2">
+                      <div>
+                        <p className="text-[12px] font-semibold">قواعد التصعيد</p>
+                        <p className="text-[10.5px] text-text-muted">كلمة مفتاحية أو نية أو تكرار عدم الفهم ← تحويل أو رسالة</p>
+                      </div>
+                      <Button type="button" variant="outline" size="sm" icon={<Plus className="h-3.5 w-3.5" />}
+                        onClick={() => setEscalationRules([...escalationRules, { type: 'keyword', keywords: '', intents: '', after_failures: 2, action: 'transfer', message: '', destination: '' }])}>
+                        إضافة قاعدة
+                      </Button>
+                    </div>
+                    {escalationRules.length === 0 ? (
+                      <p className="rounded-lg border border-dashed border-border p-3 text-center text-[11.5px] text-text-muted">لا قواعد بعد</p>
+                    ) : (
+                      <div className="space-y-2">
+                        {escalationRules.map((rule, i) => {
+                          const update = (patch: Partial<EscalationRuleDraft>) => setEscalationRules(escalationRules.map((r, j) => j === i ? { ...r, ...patch } : r));
+                          return (
+                            <div key={i} className="space-y-2 rounded-lg border border-border bg-surface p-2.5">
+                              <div className="flex items-center justify-between">
+                                <span className="font-mono text-[10px] text-text-muted">قاعدة #{i + 1}</span>
+                                <button type="button" onClick={() => setEscalationRules(escalationRules.filter((_, j) => j !== i))} className="text-text-secondary transition hover:text-danger" aria-label="حذف القاعدة">
+                                  <Trash2 className="h-4 w-4" />
+                                </button>
+                              </div>
+                              <div className="grid gap-2 sm:grid-cols-2">
+                                <Select value={rule.type} onChange={(e: any) => update({ type: e.target.value })}>
+                                  <option value="keyword">كلمات مفتاحية</option>
+                                  <option value="intent">نية (intent)</option>
+                                  <option value="repeated_failures">تكرار عدم الفهم</option>
+                                </Select>
+                                <Select value={rule.action} onChange={(e: any) => update({ action: e.target.value })}>
+                                  <option value="transfer">تحويل لموظف</option>
+                                  <option value="message">رسالة فقط</option>
+                                </Select>
+                              </div>
+                              {rule.type === 'keyword' && <Input value={rule.keywords} onChange={(e: any) => update({ keywords: e.target.value })} placeholder="كلمات مفصولة بفاصلة: شكوى، مدير، موظف" />}
+                              {rule.type === 'intent' && <Input dir="ltr" value={rule.intents} onChange={(e: any) => update({ intents: e.target.value })} placeholder="transfer, complaint" />}
+                              {rule.type === 'repeated_failures' && (
+                                <Field label="بعد كم رد غير مفهوم؟">
+                                  <Input type="number" min={1} max={10} value={rule.after_failures} onChange={(e: any) => update({ after_failures: Number(e.target.value) || 2 })} />
+                                </Field>
+                              )}
+                              <Input value={rule.message} onChange={(e: any) => update({ message: e.target.value })} placeholder="رسالة الرد (اختياري)" />
+                              {rule.action === 'transfer' && <Input dir="ltr" value={rule.destination} onChange={(e: any) => update({ destination: e.target.value })} placeholder="رقم جهة التحويل (اختياري)" />}
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
+                </>
+              )}
+            </div>
           </div>
         )}
 
@@ -278,6 +475,9 @@ export default function ClinicWizard() {
                 <li>• {doctors.filter((d: any) => d.name).length} طبيب — لا يُختلق أسماء غير مُدخلة</li>
                 <li>• {services.filter((s: any) => s.name).length} خدمة{services.some((s: any) => s.price != null) ? ' بأسعار معلنة' : ' بلا أسعار معلنة'}</li>
                 <li>• الحجوزات: {permissions.booking_needs_approval ? 'بانتظار موافقة موظف (pending)' : 'تأكيد مباشر (confirmed)'}</li>
+                {data?.agent && (
+                  <li>• دورة حياة الوكيل ({data.agent.name}): {workingHoursEnabled ? 'ساعات عمل محددة' : 'يعمل دائماً'} — السلوك خارج الدوام: {{ normal: 'يعمل كالمعتاد', message: 'رسالة فقط', transfer: 'رسالة ثم تحويل', voicemail: 'رسالة تسجيل' }[afterHoursMode]} — قواعد التصعيد: {escalationRules.length}</li>
+                )}
               </ul>
             </div>
             <div className="rounded-xl border border-border bg-surface-2 p-3 text-[11.5px] text-text-secondary">

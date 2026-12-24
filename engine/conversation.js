@@ -3,6 +3,8 @@
  * يعزل منطق المحادثة عن مزود LLM (انظر providers/llm.js).
  */
 import { splitIntoSentences } from './chunker.js';
+import { summarizeWorkflowsForPrompt } from './workflows.js';
+import { buildRetrievedBlock } from './rag.js';
 
 const DIALECT_LABELS = {
   saudi: 'اللهجة السعودية العامية (خليجي محترم ومهني)',
@@ -19,7 +21,7 @@ const PERSONALITY_PRESETS = {
   playful: 'مرح وخفيف الظل مع الحفاظ على الاحترام المهني.',
 };
 
-export function buildSystemPrompt({ agent = {}, organization = {}, knowledge = {} } = {}) {
+export function buildSystemPrompt({ agent = {}, organization = {}, knowledge = {}, workflows = [], retrieved = null } = {}) {
   const profile = knowledge.profile || {};
   const faqs = knowledge.faqs || [];
   const dialect = DIALECT_LABELS[agent.dialect] || DIALECT_LABELS.saudi;
@@ -49,6 +51,38 @@ export function buildSystemPrompt({ agent = {}, organization = {}, knowledge = {
     lines.push('الأسئلة الشائعة المعتمدة:');
     for (const faq of faqs.slice(0, 30)) lines.push(`س: ${faq.question}\nج: ${faq.answer}`);
   }
+
+  // محتوى المواقع المستوردة — بحد أقصى للحجم كي لا يتضخم الطلب للـLLM.
+  const webPages = knowledge.web_pages || [];
+  if (webPages.length) {
+    const WEB_BUDGET = 3500;
+    let used = 0;
+    const webLines = [];
+    for (const page of webPages) {
+      if (used >= WEB_BUDGET) break;
+      const text = (page.chunks || []).join('\n');
+      if (!text) continue;
+      const slice = text.slice(0, Math.min(1200, WEB_BUDGET - used));
+      used += slice.length;
+      webLines.push(`[${page.title || 'موقع الشركة'}] ${slice}`);
+    }
+    if (webLines.length) {
+      lines.push('معلومات من موقع الشركة (مرجع معتمد — إن لم تجد الجواب فيه اعتذر وحوّل لموظف):');
+      lines.push(...webLines);
+    }
+  }
+
+  // مقتطفات RAG المسترجعة لكلام المتصل (أفضل المقاطع صلةً فقط — لا المحتوى كله)
+  const snippets = Array.isArray(retrieved) ? retrieved : (Array.isArray(knowledge.retrieved) ? knowledge.retrieved : []);
+  const retrievedBlock = buildRetrievedBlock(snippets);
+  if (retrievedBlock) lines.push(retrievedBlock);
+
+  // مسارات العمل الموجهة (P2): ملخص مضغوط من المسارات النشطة للوكيل/الشركة
+  const workflowBlock = summarizeWorkflowsForPrompt(
+    Array.isArray(workflows) && workflows.length ? workflows : (knowledge.workflows || [])
+  );
+  if (workflowBlock) lines.push(workflowBlock);
+
   return lines.join('\n');
 }
 

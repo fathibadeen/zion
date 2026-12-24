@@ -230,20 +230,20 @@ export const microsoft = {
   GRAPH: 'https://graph.microsoft.com/v1.0/me',
   SCOPES: ['openid', 'profile', 'offline_access', 'Files.ReadWrite.All'].join(' '),
 
-  async exchangeCode({ code, clientId, clientSecret, redirectUri }) {
+  async exchangeCode({ code, clientId, clientSecret, redirectUri, scope }) {
     const res = await safeFetch(this.OAUTH_TOKEN, {
       method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-      body: new URLSearchParams({ code, client_id: clientId, client_secret: clientSecret, redirect_uri: redirectUri, grant_type: 'authorization_code', scope: this.SCOPES }).toString(),
+      body: new URLSearchParams({ code, client_id: clientId, client_secret: clientSecret, redirect_uri: redirectUri, grant_type: 'authorization_code', scope: scope || this.SCOPES }).toString(),
     }, TIMEOUT);
     const data = await res.json();
     if (!res.ok) throw new Error(`Microsoft OAuth: ${data.error_description || res.status}`);
     return data;
   },
 
-  async refreshAccessToken({ refreshToken, clientId, clientSecret }) {
+  async refreshAccessToken({ refreshToken, clientId, clientSecret, scope }) {
     const res = await safeFetch(this.OAUTH_TOKEN, {
       method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-      body: new URLSearchParams({ refresh_token: refreshToken, client_id: clientId, client_secret: clientSecret, grant_type: 'refresh_token', scope: this.SCOPES }).toString(),
+      body: new URLSearchParams({ refresh_token: refreshToken, client_id: clientId, client_secret: clientSecret, grant_type: 'refresh_token', scope: scope || this.SCOPES }).toString(),
     }, TIMEOUT);
     const data = await res.json();
     if (!res.ok) throw new Error(`Microsoft refresh: ${data.error_description || res.status}`);
@@ -344,10 +344,172 @@ export const rest = {
   },
 };
 
+/** ------------------------------ Google Drive ------------------------------ */
+export const googleDrive = {
+  OAUTH_AUTH: google.OAUTH_AUTH,
+  OAUTH_TOKEN: google.OAUTH_TOKEN,
+  SCOPES: ['https://www.googleapis.com/auth/drive.readonly'].join(' '),
+  exchangeCode: (args) => google.exchangeCode(args),
+  refreshAccessToken: (args) => google.refreshAccessToken(args),
+
+  /** سرد ملفات Drive (بحث بالاسم اختياري) — بلا ملفات المحذوفة. */
+  async listFiles(accessToken, { query = '', pageSize = 50 } = {}) {
+    const safeQuery = String(query || '').replace(/['\\]/g, '').slice(0, 100);
+    const q = ["trashed=false", safeQuery ? `name contains '${safeQuery}'` : ''].filter(Boolean).join(' and ');
+    const params = new URLSearchParams({
+      q, pageSize: String(Math.min(100, Number(pageSize) || 50)),
+      fields: 'files(id,name,mimeType,modifiedTime,size,webViewLink)', orderBy: 'modifiedTime desc',
+    });
+    const res = await safeFetch(`${google.DRIVE}?${params}`, { headers: { Authorization: `Bearer ${accessToken}` } }, TIMEOUT);
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(`Google Drive: ${data.error?.message || res.status}`);
+    return (data.files || []).map((f) => ({
+      id: f.id, name: f.name, mime: f.mimeType, modified_at: f.modifiedTime,
+      size: f.size ? Number(f.size) : null, url: f.webViewLink || null,
+    }));
+  },
+
+  /** قراءة نص ملف: مستندات Google تُصدَّر نصاً، والملفات النصية تُنزَّل مباشرة. */
+  async readFileText(accessToken, { fileId } = {}) {
+    if (!fileId) throw new Error('معرّف الملف (fileId) مطلوب');
+    const metaRes = await safeFetch(`${google.DRIVE}/${encodeURIComponent(fileId)}?fields=id,name,mimeType`, { headers: { Authorization: `Bearer ${accessToken}` } }, TIMEOUT);
+    const meta = await metaRes.json().catch(() => ({}));
+    if (!metaRes.ok) throw new Error(`Google Drive: ${meta.error?.message || metaRes.status}`);
+    const mime = String(meta.mimeType || '');
+    let text = '';
+    if (mime === 'application/vnd.google-apps.document') {
+      const res = await safeFetch(`${google.DRIVE}/${encodeURIComponent(fileId)}/export?mimeType=text/plain`, { headers: { Authorization: `Bearer ${accessToken}` } }, TIMEOUT);
+      if (!res.ok) throw new Error(`Google Drive export: ${res.status}`);
+      text = await res.text();
+    } else if (mime.startsWith('text/') || ['application/json', 'application/xml', 'application/csv'].includes(mime)) {
+      const res = await safeFetch(`${google.DRIVE}/${encodeURIComponent(fileId)}?alt=media`, { headers: { Authorization: `Bearer ${accessToken}` } }, TIMEOUT);
+      if (!res.ok) throw new Error(`Google Drive download: ${res.status}`);
+      text = await res.text();
+    } else {
+      throw new Error(`نوع الملف (${mime || 'غير معروف'}) غير مدعوم للقراءة النصية`);
+    }
+    return { id: meta.id, name: meta.name, mime, text: String(text || '').slice(0, 200000) };
+  },
+};
+
+/** ------------------------------ Google Calendar ------------------------------ */
+export const googleCalendar = {
+  OAUTH_AUTH: google.OAUTH_AUTH,
+  OAUTH_TOKEN: google.OAUTH_TOKEN,
+  API: 'https://www.googleapis.com/calendar/v3',
+  SCOPES: ['https://www.googleapis.com/auth/calendar.events', 'https://www.googleapis.com/auth/calendar.readonly'].join(' '),
+  exchangeCode: (args) => google.exchangeCode(args),
+  refreshAccessToken: (args) => google.refreshAccessToken(args),
+
+  async listEvents(accessToken, { calendarId = 'primary', timeMin, timeMax, maxResults = 50 } = {}) {
+    const params = new URLSearchParams({
+      singleEvents: 'true', orderBy: 'startTime', maxResults: String(Math.min(250, Number(maxResults) || 50)),
+      timeMin: timeMin || new Date().toISOString(),
+    });
+    if (timeMax) params.set('timeMax', timeMax);
+    const res = await safeFetch(`${this.API}/calendars/${encodeURIComponent(calendarId)}/events?${params}`, { headers: { Authorization: `Bearer ${accessToken}` } }, TIMEOUT);
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(`Google Calendar: ${data.error?.message || res.status}`);
+    return (data.items || []).map((e) => ({
+      id: e.id, summary: e.summary || '', start: e.start?.dateTime || e.start?.date || null,
+      end: e.end?.dateTime || e.end?.date || null, attendees: (e.attendees || []).map((a) => a.email), html_link: e.htmlLink || null,
+    }));
+  },
+
+  async createEvent(accessToken, { calendarId = 'primary', summary, description, start, end, attendees = [], timezone = 'Asia/Riyadh' } = {}) {
+    if (!summary || !start || !end) throw new Error('عنوان الحدث ووقت البداية والنهاية مطلوبة');
+    const res = await safeFetch(`${this.API}/calendars/${encodeURIComponent(calendarId)}/events`, {
+      method: 'POST', headers: { Authorization: `Bearer ${accessToken}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        summary, description: description || undefined,
+        start: { dateTime: start, timeZone: timezone }, end: { dateTime: end, timeZone: timezone },
+        attendees: (Array.isArray(attendees) ? attendees : []).filter(Boolean).map((email) => ({ email })),
+      }),
+    }, TIMEOUT);
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(`Google Calendar: ${data.error?.message || res.status}`);
+    return { id: data.id, html_link: data.htmlLink || null, summary: data.summary || summary, start: data.start?.dateTime || start, end: data.end?.dateTime || end };
+  },
+};
+
+/** --------------------------- Microsoft Outlook Calendar --------------------------- */
+export const microsoftCalendar = {
+  OAUTH_AUTH: microsoft.OAUTH_AUTH,
+  OAUTH_TOKEN: microsoft.OAUTH_TOKEN,
+  API: 'https://graph.microsoft.com/v1.0/me',
+  SCOPES: ['openid', 'profile', 'offline_access', 'Calendars.ReadWrite'].join(' '),
+  exchangeCode: (args) => microsoft.exchangeCode({ ...args, scope: microsoftCalendar.SCOPES }),
+  refreshAccessToken: (args) => microsoft.refreshAccessToken({ ...args, scope: microsoftCalendar.SCOPES }),
+
+  async listEvents(accessToken, { timeMin, timeMax, maxResults = 50 } = {}) {
+    const params = new URLSearchParams({
+      $top: String(Math.min(100, Number(maxResults) || 50)), $orderby: 'start/dateTime',
+      $select: 'id,subject,start,end,attendees,webLink',
+    });
+    const headers = { Authorization: `Bearer ${accessToken}`, Prefer: 'outlook.timezone="Asia/Riyadh"' };
+    const res = await safeFetch(`${this.API}/calendarView?${params}&startDateTime=${encodeURIComponent(timeMin || new Date().toISOString())}&endDateTime=${encodeURIComponent(timeMax || new Date(Date.now() + 7 * 86400000).toISOString())}`, { headers }, TIMEOUT);
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(`Outlook Calendar: ${data.error?.message || res.status}`);
+    return (data.value || []).map((e) => ({
+      id: e.id, summary: e.subject || '', start: e.start?.dateTime || null, end: e.end?.dateTime || null,
+      attendees: (e.attendees || []).map((a) => a.emailAddress?.address).filter(Boolean), html_link: e.webLink || null,
+    }));
+  },
+
+  async createEvent(accessToken, { summary, description, start, end, attendees = [], timezone = 'Asia/Riyadh' } = {}) {
+    if (!summary || !start || !end) throw new Error('عنوان الحدث ووقت البداية والنهاية مطلوبة');
+    const res = await safeFetch(`${this.API}/events`, {
+      method: 'POST', headers: { Authorization: `Bearer ${accessToken}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        subject: summary, body: description ? { contentType: 'text', content: description } : undefined,
+        start: { dateTime: start, timeZone: timezone }, end: { dateTime: end, timeZone: timezone },
+        attendees: (Array.isArray(attendees) ? attendees : []).filter(Boolean).map((email) => ({ emailAddress: { address: email } })),
+      }),
+    }, TIMEOUT);
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(`Outlook Calendar: ${data.error?.message || res.status}`);
+    return { id: data.id, html_link: data.webLink || null, summary: data.subject || summary, start: data.start?.dateTime || start, end: data.end?.dateTime || end };
+  },
+};
+
+/** ------------------------------ HubSpot CRM ------------------------------ */
+export const hubspot = {
+  API: 'https://api.hubapi.com',
+
+  async listContacts(accessToken, { query = '', limit = 20 } = {}) {
+    const res = await safeFetch(`${this.API}/crm/v3/objects/contacts?limit=${Math.min(100, Number(limit) || 20)}&properties=email,firstname,lastname,phone,company`, { headers: { Authorization: `Bearer ${accessToken}` } }, TIMEOUT);
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(`HubSpot: ${data.message || res.status}`);
+    let contacts = (data.results || []).map((c) => ({ id: c.id, ...(c.properties || {}) }));
+    const q = String(query || '').trim().toLowerCase();
+    if (q) contacts = contacts.filter((c) => Object.values(c).some((v) => String(v || '').toLowerCase().includes(q)));
+    return contacts;
+  },
+
+  async createContact(accessToken, { email, firstname, lastname, phone, company } = {}) {
+    if (!email) throw new Error('بريد جهة الاتصال مطلوب');
+    const res = await safeFetch(`${this.API}/crm/v3/objects/contacts`, {
+      method: 'POST', headers: { Authorization: `Bearer ${accessToken}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ properties: {
+        email,
+        ...(firstname ? { firstname } : {}), ...(lastname ? { lastname } : {}),
+        ...(phone ? { phone } : {}), ...(company ? { company } : {}),
+      } }),
+    }, TIMEOUT);
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(`HubSpot: ${data.message || res.status}`);
+    return { id: data.id, ...(data.properties || {}) };
+  },
+};
+
 export const PROVIDERS = {
   google_sheets: { label: 'Google Sheets', oauth: true, kind: 'sheets', client: google },
+  google_drive: { label: 'Google Drive', oauth: true, kind: 'drive', client: googleDrive },
+  google_calendar: { label: 'Google Calendar', oauth: true, kind: 'calendar', client: googleCalendar },
   excel_online: { label: 'Microsoft Excel Online', oauth: true, kind: 'excel', client: microsoft },
+  microsoft_calendar: { label: 'Microsoft Outlook Calendar', oauth: true, kind: 'calendar', client: microsoftCalendar },
+  hubspot: { label: 'HubSpot CRM', oauth: false, kind: 'crm', client: hubspot },
   custom_api: { label: 'Custom REST API', oauth: false, kind: 'rest', client: rest },
 };
 
-export default { google, microsoft, rest, PROVIDERS, maskSecret };
+export default { google, microsoft, rest, googleDrive, googleCalendar, microsoftCalendar, hubspot, PROVIDERS, maskSecret };

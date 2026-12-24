@@ -1,6 +1,9 @@
 /** الفوترة والدفع — SAR شامل الضريبة + فاتورة إلكترونية ZATCA + بوابة ميسر */
 import supabase from './db-client.js';
 import QRCode from 'qrcode';
+import { applyCors } from '../engine/cors.js';
+import { enforceRateLimit } from '../engine/api-rate-limit.js';
+import { authServiceUnavailable } from '../engine/api-helpers.js';
 
 const VAT_RATE = 0.15;
 
@@ -338,10 +341,9 @@ async function buildZatcaInvoice(invoice, settings, { buyerVat = null } = {}) {
 }
 
 export default async function handler(req, res) {
-  res.setHeader('Access-Control-Allow-Origin', '*');
-  res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS');
-  res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
+  applyCors(req, res);
   if (req.method === 'OPTIONS') return res.status(204).end();
+  enforceRateLimit(req, { scope: 'billing', limit: 120, windowMs: 60_000 });
 
   try {
     const mode = req.query.mode || 'overview';
@@ -383,9 +385,10 @@ export default async function handler(req, res) {
     /* ------------------ مصادقة للعمليات التالية ------------------ */
     const token = req.headers.authorization?.replace('Bearer ', '');
     const { data: { user }, error: authError } = token
-      ? await supabase.auth.getUser(token)
+      ? await supabase.auth.getUser(token).catch((e) => ({ data: { user: null }, error: e }))
       : { data: { user: null }, error: null };
     if (req.method !== 'GET' || mode !== 'plans') {
+      if (authError && authServiceUnavailable(authError)) return res.status(503).json({ error: 'تعذّر التحقق من الجلسة حالياً. أعد المحاولة بعد قليل.', code: 'db_unavailable', retryable: true });
       if (authError || !user) return res.status(401).json({ error: 'يجب تسجيل الدخول' });
     }
     const organizationId = req.query.organization_id || req.body?.organization_id;

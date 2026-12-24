@@ -16,11 +16,24 @@ export default withApi(async (req, res) => {
   const membership = await requireMembership(authUser, organizationId);
 
   if (req.method === 'PUT') {
+    if (membership.role !== 'owner' && membership.role !== 'admin') {
+      throw new ApiError(403, 'تعديل بيانات الشركة يتطلب صلاحية مالك أو مسؤول');
+    }
     const { name, business_type, status } = req.body || {};
     const patch = {};
-    if (name) patch.name = String(name).trim();
-    if (business_type) patch.business_type = business_type;
-    if (status && ['active', 'suspended'].includes(status)) patch.status = status;
+    if (name !== undefined) {
+      const clean = String(name).trim();
+      if (clean.length < 2) throw new ApiError(400, 'اسم الشركة مطلوب (حرفان على الأقل)');
+      patch.name = clean;
+    }
+    if (business_type !== undefined) patch.business_type = business_type ? String(business_type).trim() : null;
+    if (status !== undefined) {
+      // تعليق الشركة أو إعادة تنشيطها قرار مالك فقط — لا يُسمح به لعضو أو مسؤول
+      if (membership.role !== 'owner') throw new ApiError(403, 'تغيير حالة الشركة متاح للمالك فقط');
+      if (!['active', 'suspended'].includes(status)) throw new ApiError(400, 'حالة الشركة غير صحيحة');
+      patch.status = status;
+    }
+    if (Object.keys(patch).length === 0) throw new ApiError(400, 'لا توجد حقول للتحديث');
     const { data, error } = await supabase.from('organizations').update(patch).eq('id', organizationId).select().single();
     if (error) throw new ApiError(500, 'تعذر تحديث الشركة: ' + error.message);
     await audit(organizationId, authUser, 'organization.updated', 'organization', organizationId, patch);

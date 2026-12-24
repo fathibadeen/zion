@@ -4,6 +4,8 @@
  * الأدوار: super_admin | admin | support_agent | finance_manager | technical_operator
  */
 import supabase from '../api/db-client.js';
+import { applyCors } from './cors.js';
+import { enforceRateLimit } from './api-rate-limit.js';
 
 export const STAFF_ROLES = ['super_admin', 'admin', 'support_agent', 'finance_manager', 'technical_operator'];
 
@@ -44,8 +46,23 @@ function readAal(token) {
 export async function requireStaff(req, roles = []) {
   const token = (req.headers.authorization || '').replace('Bearer ', '').trim();
   if (!token) throw new AdminApiError(401, 'يجب تسجيل الدخول بحساب موظف المنصة');
-  const { data, error } = await supabase.auth.getUser(token);
-  if (error || !data || !data.user) throw new AdminApiError(401, 'الجلسة غير صالحة');
+  let data;
+  let error;
+  try {
+    ({ data, error } = await supabase.auth.getUser(token));
+  } catch (e) {
+    console.error('[sawti-admin] auth service error:', e && (e.stack || e.message || e));
+    throw new AdminApiError(503, 'تعذّر التحقق من الجلسة حالياً. أعد المحاولة بعد قليل.');
+  }
+  if (error) {
+    const text = `${error.message || ''} ${error.details || ''} ${error.code || ''}`;
+    if (/DB_UNAVAILABLE|DB_TIMEOUT|fetch failed|timeout|timed out|aborted|ECONNRESET|ECONNREFUSED|ETIMEDOUT|network|status 5\d\d/i.test(text) || (error.status && Number(error.status) >= 500)) {
+      console.error('[sawti-admin] auth service unavailable:', error.message);
+      throw new AdminApiError(503, 'تعذّر التحقق من الجلسة حالياً. أعد المحاولة بعد قليل.');
+    }
+    throw new AdminApiError(401, 'الجلسة غير صالحة');
+  }
+  if (!data || !data.user) throw new AdminApiError(401, 'الجلسة غير صالحة');
   const user = data.user;
 
   const { data: staff, error: staffError } = await supabase
@@ -113,11 +130,10 @@ export async function adminAudit(staff, action, entityType, entityId, details) {
 
 export function withAdmin(roles, handler) {
   return async (req, res) => {
-    res.setHeader('Access-Control-Allow-Origin', '*');
-    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS');
-    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
+    applyCors(req, res);
     if (req.method === 'OPTIONS') return res.status(204).end();
     try {
+      enforceRateLimit(req, { scope: 'admin-global', limit: 300, windowMs: 60_000 });
       const ctx = await requireStaff(req, req.method === 'GET' ? [] : roles);
       return await handler(req, res, ctx);
     } catch (err) {
@@ -131,30 +147,104 @@ export function withAdmin(roles, handler) {
 /* ------------------------- تشفير مفاتيح المزودين ------------------------- */
 import crypto from 'node:crypto';
 
-function encryptionKey() {
-  const secret = process.env.SUPABASE_SERVICE_ROLE_KEY || process.env.ADMIN_SECRET || 'sawti-local-dev-secret';
+/**
+ * تشفير الأسرار — AES-256-GCM بمفتاح مخصص قابل للتدوير.
+ *
+ * - المفتاح الأساسي: SAWTI_ENCRYPTION_KEY (أو ENCRYPTION_KEY).
+ * - المفاتيح القديمة أثناء التدوير: SAWTI_ENCRYPTION_KEYS_OLD (مفصولة بفواصل).
+ * - توافق رجعي: النصوص القديمة (بلا بادئة) تُفك بمشتق SUPABASE_SERVICE_ROLE_KEY.
+ * - لا بديل ضعيف في الإنتاج: غياب كل المفاتيح يرمي خطأ بدل استخدام مفتاح معروف.
+ * - النصوص الجديدة تُكتب ببادئة v2: لتمييزها عن القديمة.
+ */
+function deriveKey(secret) {
   return crypto.createHash('sha256').update(String(secret)).digest();
+}
+
+function explicitKeyMaterial() {
+  return String(process.env.SAWTI_ENCRYPTION_KEY || process.env.ENCRYPTION_KEY || '').trim();
+}
+
+function oldKeyMaterials() {
+  return String(process.env.SAWTI_ENCRYPTION_KEYS_OLD || '')
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean);
+}
+
+function legacyKeyMaterial() {
+  const fromEnv = process.env.SUPABASE_SERVICE_ROLE_KEY || process.env.ADMIN_SECRET || '';
+  if (fromEnv) return String(fromEnv);
+  // البديل المحلي مسموح فقط خارج الإنتاج (للاختبارات والتطوير).
+  return process.env.NODE_ENV === 'production' ? '' : 'sawti-local-dev-secret';
+}
+
+function primaryKey() {
+  const explicit = explicitKeyMaterial();
+  if (explicit) return { id: 'v2', key: deriveKey(explicit) };
+  const legacy = legacyKeyMaterial();
+  if (legacy) return { id: 'legacy', key: deriveKey(legacy) };
+  throw new Error('مفتاح التشفير غير مضبوط — أضف SAWTI_ENCRYPTION_KEY');
 }
 
 export function encryptSecret(plain) {
   if (!plain) return null;
+  const { id, key } = primaryKey();
   const iv = crypto.randomBytes(12);
-  const cipher = crypto.createCipheriv('aes-256-gcm', encryptionKey(), iv);
+  const cipher = crypto.createCipheriv('aes-256-gcm', key, iv);
   const enc = Buffer.concat([cipher.update(String(plain), 'utf8'), cipher.final()]);
   const tag = cipher.getAuthTag();
-  return `${iv.toString('hex')}:${tag.toString('hex')}:${enc.toString('hex')}`;
+  const body = `${iv.toString('hex')}:${tag.toString('hex')}:${enc.toString('hex')}`;
+  return id === 'v2' ? `v2:${body}` : body;
 }
 
 export function decryptSecret(payload) {
+  if (!payload) return null;
   try {
-    if (!payload) return null;
-    const [ivHex, tagHex, dataHex] = String(payload).split(':');
-    const decipher = crypto.createDecipheriv('aes-256-gcm', encryptionKey(), Buffer.from(ivHex, 'hex'));
-    decipher.setAuthTag(Buffer.from(tagHex, 'hex'));
-    return Buffer.concat([decipher.update(Buffer.from(dataHex, 'hex')), decipher.final()]).toString('utf8');
+    const text = String(payload);
+    const isV2 = text.startsWith('v2:');
+    const body = isV2 ? text.slice(3) : text;
+    const [ivHex, tagHex, dataHex] = body.split(':');
+    if (!ivHex || !tagHex || !dataHex) return null;
+    const keys = [];
+    if (isV2) {
+      const explicit = explicitKeyMaterial();
+      if (explicit) keys.push(deriveKey(explicit));
+      for (const old of oldKeyMaterials()) keys.push(deriveKey(old));
+    } else {
+      const legacy = legacyKeyMaterial();
+      if (legacy) keys.push(deriveKey(legacy));
+      const explicit = explicitKeyMaterial();
+      if (explicit) keys.push(deriveKey(explicit));
+    }
+    for (const key of keys) {
+      try {
+        const decipher = crypto.createDecipheriv('aes-256-gcm', key, Buffer.from(ivHex, 'hex'));
+        decipher.setAuthTag(Buffer.from(tagHex, 'hex'));
+        return Buffer.concat([decipher.update(Buffer.from(dataHex, 'hex')), decipher.final()]).toString('utf8');
+      } catch {
+        // جرّب المفتاح التالي
+      }
+    }
   } catch {
     return null;
   }
+  return null;
+}
+
+/** يعيد تشفير نص بالمفتاح الأساسي الحالي (للتدوير). يعيد null إذا تعذّر الفك. */
+export function reencryptSecret(payload) {
+  const plain = decryptSecret(payload);
+  if (plain === null) return null;
+  return encryptSecret(plain);
+}
+
+/** هل النص مشفّر بالمفتاح الأساسي الحالي؟ (لتفادي إعادة كتابة غير لازمة) */
+export function secretNeedsRotation(payload) {
+  if (!payload) return false;
+  const text = String(payload);
+  const explicit = explicitKeyMaterial();
+  if (explicit) return !text.startsWith('v2:');
+  return text.startsWith('v2:');
 }
 
 /** إرجاع نسخة مقنعة فقط — لا تُرجع القيمة الحقيقية للمتصفح أبداً. */
@@ -165,4 +255,4 @@ export function maskSecret(payload) {
   return `sk-••••••••${tail}`;
 }
 
-export default { requireStaff, withAdmin, adminAudit, STAFF_ROLES, ROLE_LABELS, encryptSecret, decryptSecret, maskSecret };
+export default { requireStaff, withAdmin, adminAudit, STAFF_ROLES, ROLE_LABELS, encryptSecret, decryptSecret, reencryptSecret, secretNeedsRotation, maskSecret };

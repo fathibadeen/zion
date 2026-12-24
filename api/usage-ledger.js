@@ -55,6 +55,8 @@ export default withApi(async (req, res) => {
     totalsByType[u.usage_type].requests += 1;
   }
   totalsByType.storage_mb = { quantity: Number(storageMb.toFixed(2)), provider_cost: Number(storageProviderCost.toFixed(4)), customer_fee: Number(storageCustomerFee.toFixed(2)), requests: (recordings || []).length };
+  // قد لا توجد أي سجلات telephony_minutes بعد — لا تفترض وجود المفتاح
+  if (!totalsByType.telephony_minutes) totalsByType.telephony_minutes = { quantity: 0, provider_cost: 0, customer_fee: 0, requests: 0 };
   totalsByType.telephony_minutes.quantity = callRows.reduce((s, c) => s + (c.duration_seconds || 0), 0) / 60;
 
   const entries = Object.values(byEntry)

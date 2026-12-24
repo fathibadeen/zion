@@ -16,6 +16,10 @@ function buildGoogleUrl(appName: string) {
   )}&response_type=code&scope=openid%20email%20profile&prompt=select_account&state=${encodeURIComponent(state)}`;
 }
 
+export function isGoogleAuthConfigured() {
+  return Boolean(import.meta.env.VITE_GOOGLE_CLIENT_ID && import.meta.env.VITE_GOOGLE_AUTH_PROXY);
+}
+
 export function signInWithGoogle(appName = 'Zion') {
   const url = buildGoogleUrl(appName);
   if (!url) {

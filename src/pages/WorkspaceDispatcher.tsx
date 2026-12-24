@@ -11,7 +11,7 @@ export default function WorkspaceDispatcher() {
   const orgId = activeOrg?.id;
   const navigate = useNavigate();
 
-  /* التوجيه بالقالب الفعلي: وجود عيادة مهيكلة يحسم الوجهة قبل أي إعداد لوجستيات */
+  /* التوجيه بالقالب الفعلي: قالب العيادة → مساحة العيادة (أو معالج الإعداد إن لم تُنشأ)، وإلا حجوزات الوكيل الداخلية، وإلا اللوجستيات */
   const { data, isLoading } = useQuery({
     queryKey: ['workspace-detect', orgId],
     queryFn: () => api<any>(`/api/clinic?view=workspace&organization_id=${orgId}`),
@@ -20,7 +20,14 @@ export default function WorkspaceDispatcher() {
 
   useEffect(() => {
     if (isLoading || !data) return;
-    navigate(data?.clinic ? '/app/clinic' : '/app/logistics', { replace: true });
+    /* clinic: مساحة العيادة (أو المعالج عند عدم وجود عيادة) · booking: حجوزات الوكيل الداخلية · logistics: افتراضي */
+    const kind = data?.clinic ? 'clinic' : (data?.workspace_kind || 'logistics');
+    const target = kind === 'clinic'
+      ? (data?.clinic ? '/app/clinic' : '/app/clinic/setup')
+      : kind === 'booking'
+        ? '/app/extensions/workspace?code=booking'
+        : '/app/logistics';
+    navigate(target, { replace: true });
   }, [data, isLoading, navigate]);
 
   return (

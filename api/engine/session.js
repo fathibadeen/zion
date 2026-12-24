@@ -11,6 +11,7 @@ import { buildSystemPrompt } from '../../engine/conversation.js';
 import { CallSession } from '../../engine/session.js';
 import { realtimeRegistry } from '../../engine/realtime/session.js';
 import { warmTtsProvider } from '../../engine/voice-warmup.js';
+import { assertCallAllowed } from '../../engine/usage-limits.js';
 
 export default withApi(async (req, res) => {
   if (req.method !== 'POST') return res.status(405).json({ error: 'استخدم POST لبدء جلسة' });
@@ -29,6 +30,9 @@ export default withApi(async (req, res) => {
     .maybeSingle();
   if (agentError) throw new ApiError(500, agentError.message);
   if (!agent) throw new ApiError(404, 'الوكيل غير موجود في هذه الشركة');
+
+  // فرض حصة الخطة قبل إنشاء أي جلسة مكالمة جديدة
+  await assertCallAllowed(organizationId);
 
   const knowledge = await loadKnowledge(organizationId, agent_id);
   const sessionId = `sess_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;

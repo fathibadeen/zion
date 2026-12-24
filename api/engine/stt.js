@@ -45,7 +45,7 @@ export default withApi(async (req, res) => {
   const provider = await getPlatformProvider('stt');
   const sampleRate = Number(body.sample_rate) || 48000;
   if (!provider.apiKey && !process.env.GROQ_API_KEY && !process.env.DEEPGRAM_API_KEY) {
-    throw new ApiError(503, 'مزود التعرف على الكلام غير مهيأ — أضف مفتاح Deepgram أو Groq');
+    throw new ApiError(503, 'مزود التعرف على الكلام غير مهيأ — أضف مفتاح Deepgram أو Groq', { expose: true, code: 'stt_not_configured' });
   }
 
   // Deepgram REST أولًا (نص أفضل للهجة الخليجية وبلا تغليف WAV)، ثم Whisper.

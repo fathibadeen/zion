@@ -1,11 +1,14 @@
 /** الدعم عبر واتساب — إعدادات عامة + تحديث من لوحة المدير */
 import supabase from './db-client.js';
+import { applyCors } from '../engine/cors.js';
+import { enforceRateLimit } from '../engine/api-rate-limit.js';
+import { authServiceUnavailable } from '../engine/api-helpers.js';
 
 export default async function handler(req, res) {
-  res.setHeader('Access-Control-Allow-Origin', '*');
+  applyCors(req, res);
   res.setHeader('Access-Control-Allow-Methods', 'GET, PUT, OPTIONS');
-  res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
   if (req.method === 'OPTIONS') return res.status(204).end();
+  enforceRateLimit(req, { scope: 'support', limit: 60, windowMs: 60_000 });
 
   // كاش CDN للقراءة العامة فقط (لا مسارات مصادقة): 5 دقائق + إعادة تحقق 10
   res.setHeader('Cache-Control', 'public, s-maxage=300, stale-while-revalidate=600');
@@ -32,7 +35,8 @@ export default async function handler(req, res) {
     if (req.method === 'PUT') {
       const token = req.headers.authorization?.replace('Bearer ', '');
       if (!token) return res.status(401).json({ error: 'يجب تسجيل الدخول' });
-      const { data: { user }, error } = await supabase.auth.getUser(token);
+      const { data: { user }, error } = await supabase.auth.getUser(token).catch((e) => ({ data: { user: null }, error: e }));
+      if (error && authServiceUnavailable(error)) return res.status(503).json({ error: 'تعذّر التحقق من الجلسة حالياً. أعد المحاولة بعد قليل.', code: 'db_unavailable', retryable: true });
       if (error || !user) return res.status(401).json({ error: 'جلسة غير صالحة' });
       const { data: staff } = await supabase
         .from('platform_staff').select('role').eq('email', user.email).maybeSingle();

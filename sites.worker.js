@@ -1,54 +1,69 @@
 /**
- * عامل نشر الواجهة الثابتة (Vite SPA) على Freebuff Sites.
+ * عامل Freebuff Sites: يقدّم الواجهة المبنية (dist) ويشغّل دوال api/** داخله.
  *
- * - المسارات العادية: تُقدَّم من الأصول المبنية (dist).
- * - مسارات /api: تُمرَّر إلى خادم Node خارجي إن ضُبط المتغيّر API_ORIGIN
- *   (Sites لا ينفّذ دوال serverless ولا خوادم Node). الوكيل هنا يحفظ نفس
- *   الأصل للمتصفح فلا حاجة لتعديل كود الواجهة ولا لـCORS.
- * - بلا API_ORIGIN: ردّ 404 JSON صريح — لا HTML بحالة 200.
+ * لماذا: الخادم المحلي والنفق العام كانا ينقطعان (VM يتوقف، نفق مجاني يدور عنوانه)
+ * فتظهر 520/502. الآن كل الطلبات تُعالَج داخل العامل نفسه، بلا خادم خارجي.
+ *
+ * - المسارات العادية: تُقدَّم من الأصول المبنية (env.ASSETS).
+ * - مسارات /api: تُنفَّذ دوال Vercel-style عبر worker/api-router.js.
+ * - الأسرار (Supabase، مفاتيح المزودين) تُضبط كأسرار Worker في Sites.
  */
+async function importHandlers() {
+  return import('virtual:api-handlers');
+}
+
+/** يوصل متغيّرات env إلى process.env كما تتوقعها دوال api/**. */
+function ensureProcessEnv(env) {
+  const g = globalThis;
+  try {
+    if (!g.process) {
+      g.process = {
+        env: {},
+        argv: [],
+        platform: 'worker',
+        versions: {},
+        cwd: () => '/',
+        nextTick: (fn, ...args) => queueMicrotask(() => fn(...args)),
+      };
+    }
+    if (!g.process.env) g.process.env = {};
+    if (typeof g.process.cwd !== 'function') g.process.cwd = () => '/';
+    for (const key of Object.keys(env || {})) {
+      const value = env[key];
+      if (typeof value !== 'string') continue;
+      if (g.process.env[key] === undefined) {
+        try { g.process.env[key] = value; } catch { /* بيئة للقراءة فقط */ }
+      }
+    }
+    try {
+      if (!g.process.env.VOICE_CACHE) g.process.env.VOICE_CACHE = 'off';
+      if (!g.process.env.NODE_ENV) g.process.env.NODE_ENV = 'production';
+      if (!g.process.env.ZION_WORKER) g.process.env.ZION_WORKER = '1';
+    } catch { /* بيئة للقراءة فقط */ }
+  } catch { /* لا نمنع الطلب */ }
+}
+
+async function handleApi(request, env, ctx) {
+  ensureProcessEnv(env);
+  let handlers;
+  try {
+    ({ handlers } = await importHandlers());
+  } catch (error) {
+    console.error('[worker] failed to load api handlers', error && (error.stack || error.message));
+    return new Response(JSON.stringify({ error: 'تعذّر تحميل واجهة API' }), {
+      status: 500,
+      headers: { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' },
+    });
+  }
+  const { handleApiRequest } = await import('./worker/api-router.js');
+  return handleApiRequest(request, handlers, ctx);
+}
+
 export default {
-  async fetch(request, env) {
+  async fetch(request, env, ctx) {
     const url = new URL(request.url);
     const isApi = url.pathname === '/api' || url.pathname.startsWith('/api/');
-
     if (!isApi) return env.ASSETS.fetch(request);
-
-    const origin = env.API_ORIGIN ? String(env.API_ORIGIN).replace(/\/+$/, '') : '';
-    if (!origin) {
-      return new Response(
-        JSON.stringify({ error: 'واجهة API تعمل على خادم Node منفصل — اضبط API_ORIGIN لهذا الموقع' }),
-        { status: 404, headers: { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' } }
-      );
-    }
-
-    const target = origin + url.pathname + url.search;
-    const headers = new Headers(request.headers);
-    // ترويسات الوكيل التي لا يجب تمريرها كما هي
-    headers.delete('host');
-    headers.delete('cf-connecting-ip');
-    headers.delete('cf-ray');
-    headers.delete('cf-visitor');
-    headers.delete('cf-ipcountry');
-    headers.delete('x-forwarded-proto');
-
-    const upstream = await fetch(target, {
-      method: request.method,
-      headers,
-      body: request.method === 'GET' || request.method === 'HEAD' ? undefined : request.body,
-      redirect: 'manual',
-    });
-
-    const responseHeaders = new Headers(upstream.headers);
-    responseHeaders.delete('content-encoding');
-    responseHeaders.delete('content-length');
-    responseHeaders.delete('transfer-encoding');
-    responseHeaders.set('cache-control', 'no-store');
-
-    return new Response(upstream.body, {
-      status: upstream.status,
-      statusText: upstream.statusText,
-      headers: responseHeaders,
-    });
+    return handleApi(request, env, ctx);
   },
 };

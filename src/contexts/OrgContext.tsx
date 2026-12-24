@@ -1,6 +1,6 @@
-import { createContext, useCallback, useContext, useEffect, useMemo, useState, type ReactNode } from 'react';
+import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
-import { api } from '../lib/api';
+import { api, ApiRequestError } from '../lib/api';
 import { useAuth } from './AuthContext';
 import type { MeResponse, OrganizationInfo } from '../types';
 
@@ -29,34 +29,51 @@ const OrgContext = createContext<OrgState>({
 });
 
 export function OrgProvider({ children }: { children: ReactNode }) {
-  const { user } = useAuth();
+  const { user, signOut } = useAuth();
   const queryClient = useQueryClient();
   const [me, setMe] = useState<MeResponse | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const meRef = useRef<MeResponse | null>(null);
 
   const load = useCallback(async () => {
     if (!user) {
+      meRef.current = null;
       setMe(null);
+      setError(null);
       setLoading(false);
       return;
     }
-    setLoading(true);
+    // لا نُظهر شاشة التحميل الكاملة عند إعادة المحاولة بعد خطأ مؤقت.
+    if (!meRef.current) setLoading(true);
     try {
       const data = await api<MeResponse>('/api/me');
+      meRef.current = data;
       setMe(data);
       setError(null);
     } catch (err) {
-      setMe(null);
+      // جلسة منتهية: أعد المستخدم إلى صفحة الدخول بدل شاشة إنشاء مساحة العمل.
+      if (err instanceof ApiRequestError && err.status === 401) {
+        await signOut();
+        return;
+      }
+      // لا نمسح بيانات مساحة العمل المحمّلة مسبقاً بسبب خطأ شبكة مؤقت.
       setError(err instanceof Error ? err.message : 'تعذر تحميل مساحة العمل');
     } finally {
       setLoading(false);
     }
-  }, [user]);
+  }, [user, signOut]);
 
   useEffect(() => {
     load();
   }, [load]);
+
+  // إعادة محاولة تلقائية عند فشل تحميل مساحة العمل (شبكة/نفق).
+  useEffect(() => {
+    if (!error || !user) return;
+    const timer = setTimeout(() => { load(); }, 4000);
+    return () => clearTimeout(timer);
+  }, [error, user, load]);
 
   const organizations = useMemo(() => me?.organizations ?? [], [me]);
 

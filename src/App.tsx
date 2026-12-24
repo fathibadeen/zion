@@ -32,6 +32,9 @@ const LogisticsWorkspace = lazy(() => import('./pages/logistics/LogisticsWorkspa
 const WorkspaceDispatcher = lazy(() => import('./pages/WorkspaceDispatcher'));
 const Billing = lazy(() => import('./pages/Billing'));
 const OpsConsole = lazy(() => import('./pages/OpsConsole'));
+const Workflows = lazy(() => import('./pages/Workflows'));
+const Reports = lazy(() => import('./pages/Reports'));
+const Invite = lazy(() => import('./pages/Invite'));
 const IntegrationsHub = lazy(() => import('./pages/IntegrationsHub'));
 const ExtensionWorkspace = lazy(() => import('./pages/ExtensionWorkspace'));
 const DeveloperShell = lazy(() => import('./components/developers/DeveloperShell').then(m => ({ default: m.DeveloperShell })));
@@ -127,6 +130,7 @@ export default function App({ children }: { children?: ReactNode }) {
                 <Route path="/templates" element={<Templates />} />
                 <Route path="/login" element={<Login />} />
                 <Route path="/signup" element={<Signup />} />
+                <Route path="/invite" element={<Suspense fallback={<RouteSpinner />}><Invite /></Suspense>} />
                 {/* Developer Portal — بوابة المطورين المستقلة */}
                 <Route path="/developers" element={
                   <Suspense fallback={<RouteSpinner />}>
@@ -170,6 +174,8 @@ export default function App({ children }: { children?: ReactNode }) {
                   <Route path="extensions" element={<Extensions />} />
                   <Route path="billing" element={<Billing />} />
                   <Route path="ops" element={<OpsConsole />} />
+                  <Route path="workflows" element={<Workflows />} />
+                  <Route path="reports" element={<Reports />} />
                   <Route path="integrations" element={<IntegrationsHub tab="overview" />} />
                   <Route path="integrations/connections" element={<IntegrationsHub tab="connections" />} />
                   <Route path="integrations/google-sheets" element={<IntegrationsHub tab="google_sheets" />} />

@@ -3,19 +3,23 @@
  * تعريف كل مؤشر موضح في الرد حتى لا يُساء تفسيره.
  */
 import supabase from './db-client.js';
+import { applyCors } from '../engine/cors.js';
+import { enforceRateLimit } from '../engine/api-rate-limit.js';
+import { authServiceUnavailable } from '../engine/api-helpers.js';
 import { splitClinicLogs, reminderOutcomeCounts } from '../engine/clinic/reminders.js';
 import { clinicDayKey, clinicTimezone } from '../engine/clinic/time.js';
 
 export default async function handler(req, res) {
-  res.setHeader('Access-Control-Allow-Origin', '*');
+  applyCors(req, res);
   res.setHeader('Access-Control-Allow-Methods', 'GET, OPTIONS');
-  res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
   if (req.method === 'OPTIONS') return res.status(204).end();
   if (req.method !== 'GET') return res.status(405).json({ error: 'GET فقط' });
   try {
+    enforceRateLimit(req, { scope: 'clinic-overview', limit: 120, windowMs: 60_000 });
     const token = req.headers.authorization?.replace('Bearer ', '');
     if (!token) return res.status(401).json({ error: 'يجب تسجيل الدخول' });
-    const { data: { user }, error: authErr } = await supabase.auth.getUser(token);
+    const { data: { user }, error: authErr } = await supabase.auth.getUser(token).catch((e) => ({ data: { user: null }, error: e }));
+    if (authErr && authServiceUnavailable(authErr)) return res.status(503).json({ error: 'تعذّر التحقق من الجلسة حالياً. أعد المحاولة بعد قليل.', code: 'db_unavailable', retryable: true });
     if (authErr || !user) return res.status(401).json({ error: 'جلسة غير صالحة' });
     const organizationId = req.query.organization_id;
     if (!organizationId) return res.status(400).json({ error: 'organization_id مطلوب' });

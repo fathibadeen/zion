@@ -8,9 +8,10 @@ import crypto from 'node:crypto';
 import supabase from '../db-client.js';
 import { getWhatsAppProvider, decryptSecret } from '../../engine/whatsapp/provider.js';
 import { processInboundMessage } from '../../engine/whatsapp/engine.js';
+import { applyCors } from '../../engine/cors.js';
 
-function cors(res) {
-  res.setHeader('Access-Control-Allow-Origin', '*');
+function cors(req, res) {
+  applyCors(req, res);
   res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
   res.setHeader('Access-Control-Allow-Headers', 'Content-Type, X-Hub-Signature-256');
   return res;
@@ -39,7 +40,7 @@ async function findChannelByNumber(rawBody) {
 }
 
 export default async function handler(req, res) {
-  cors(res);
+  cors(req, res);
   if (req.method === 'OPTIONS') return res.status(204).end();
 
   /* ---------------------------- Webhook Verification ---------------------------- */

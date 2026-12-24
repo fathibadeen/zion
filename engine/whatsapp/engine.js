@@ -10,6 +10,8 @@ import { loadKnowledge } from '../knowledge.js';
 import { buildSystemPrompt } from '../conversation.js';
 import { splitIntoSentences } from '../chunker.js';
 import { recordUsage } from './usage.js';
+import { runLiveWorkflowTurn } from '../workflow-runtime.js';
+import { assertQuotaAllowed } from '../usage-limits.js';
 
 const DEFAULT_SETTINGS = {
   welcome_message: 'هلا وغلا فيك! كيف أقدر خدمك اليوم؟',
@@ -79,10 +81,44 @@ export async function processInboundMessage({ channel, conversation, message }) 
       return { handled: true, mode: 'human_takeover', reply: null, note: 'AI متوقف — الموظف مسؤول عن المحادثة' };
     }
 
+    // 1.5) فرض حصة الخطة على الواتساب: عند نفاد الدقائق لا نولّد رداً ولا نرسل
+    try {
+      await assertQuotaAllowed(conversation.organization_id);
+    } catch (quotaErr) {
+      if (quotaErr && quotaErr.statusCode === 402) {
+        await log('processed', { error: `quota_exceeded: ${String(quotaErr.message || '').slice(0, 200)}` });
+        return {
+          handled: true,
+          mode: 'quota_blocked',
+          reply: null,
+          code: quotaErr.code || 'plan_minutes_exhausted',
+          error: quotaErr.message,
+          quota: quotaErr.quota || null,
+        };
+      }
+      throw quotaErr;
+    }
+
     const context = await historyContext(conversation.id);
     const knowledge = await loadKnowledge(conversation.organization_id, channel.assigned_agent_id);
     const llmConf = await getPlatformProvider('llm');
     const llmProvider = getLLMProvider({ api_key: llmConf.apiKey, model: llmConf.model });
+
+    // 1.7) سير العمل الحيّ: مسار نشط يطابق مشغّل whatsapp_message → رد حتمي بلا LLM
+    let workflowHandled = null;
+    try {
+      workflowHandled = await runLiveWorkflowTurn({
+        organizationId: conversation.organization_id,
+        agentId: channel.assigned_agent_id || null,
+        trigger: 'whatsapp_message',
+        text: message.body || '',
+        input: { customer_number: conversation.customer_number || null },
+        context: { channel: 'whatsapp', conversation_id: conversation.id, customer_number: conversation.customer_number || null },
+        conversationId: conversation.id,
+      });
+    } catch (wfErr) {
+      console.error('[whatsapp:workflow] live turn failed:', wfErr && wfErr.message);
+    }
 
     // 2) سياق + سياسات + معرفة الشركة في System Prompt واحد
     const systemPrompt = [
@@ -91,18 +127,25 @@ export async function processInboundMessage({ channel, conversation, message }) 
       'قواعد واتساب: ردود قصيرة (1-3 جمل)، بدون عروض غير مطلوبة، اطلب معلومات إضافية عند النقص، لا تخترع معلومات.',
     ].join('\n');
 
-    const intent = await llmProvider.classify_intent(message.body || '');
-    const escalateKeywords = (settings.escalation_rules.keywords || []).some((k) => (message.body || '').includes(k));
-    const shouldEscalate = escalateKeywords || intent === 'transfer' || intent === 'complaint';
-
+    const usedWorkflow = Boolean(workflowHandled && workflowHandled.handled && workflowHandled.reply);
+    let intent = null;
+    let shouldEscalate = false;
     let reply;
-    if (shouldEscalate && settings.human_handover?.enabled) {
-      reply = settings.human_handover?.note || 'سيتم تحويلك لموظفنا الآن، ثواني ويكون معك.';
+    if (usedWorkflow) {
+      reply = workflowHandled.reply;
+      shouldEscalate = Boolean(workflowHandled.transferred);
     } else {
-      const outOfHours = !withinBusinessHours(settings).open;
-      reply = outOfHours && settings.out_of_office_message && conversation.last_message_direction === 'in'
-        ? settings.out_of_office_message
-        : await llmProvider.generate_response({ systemPrompt, messages: [...context, { role: 'caller', content: message.body }], knowledge, agent: { name: channel.business_name || 'الشركة' } });
+      intent = await llmProvider.classify_intent(message.body || '');
+      const escalateKeywords = (settings.escalation_rules.keywords || []).some((k) => (message.body || '').includes(k));
+      shouldEscalate = escalateKeywords || intent === 'transfer' || intent === 'complaint';
+      if (shouldEscalate && settings.human_handover?.enabled) {
+        reply = settings.human_handover?.note || 'سيتم تحويلك لموظفنا الآن، ثواني ويكون معك.';
+      } else {
+        const outOfHours = !withinBusinessHours(settings).open;
+        reply = outOfHours && settings.out_of_office_message && conversation.last_message_direction === 'in'
+          ? settings.out_of_office_message
+          : await llmProvider.generate_response({ systemPrompt, messages: [...context, { role: 'caller', content: message.body }], knowledge, agent: { name: channel.business_name || 'الشركة' } });
+      }
     }
 
     // 3) تقسيم الجمل وفق سياسات WhatsApp (رسائل قصيرة)
@@ -113,16 +156,26 @@ export async function processInboundMessage({ channel, conversation, message }) 
       sent.push(result);
     }
 
-    // 4) تحويل بشري عند الحاجة
-    if (shouldEscalate && settings.human_handover?.enabled) {
+    // 4) تحويل بشري عند الحاجة (من الوكيل أو من خطوة transfer في سير العمل)
+    if ((shouldEscalate && settings.human_handover?.enabled) || workflowHandled?.transferred) {
       await supabase.from('whatsapp_conversations').update({ status: 'waiting_human', assigned_staff: settings.human_handover?.assign_to || null, updated_at: new Date().toISOString() }).eq('id', conversation.id);
     }
 
-    await recordUsage({ organization_id: conversation.organization_id, conversation_id: conversation.id, usage_type: 'llm_tokens', quantity: Math.round(((systemPrompt.length + reply.length) / 3.5)) });
+    if (!usedWorkflow) {
+      await recordUsage({ organization_id: conversation.organization_id, conversation_id: conversation.id, usage_type: 'llm_tokens', quantity: Math.round(((systemPrompt.length + reply.length) / 3.5)) });
+    }
     await recordUsage({ organization_id: conversation.organization_id, conversation_id: conversation.id, usage_type: 'whatsapp_messages', quantity: sent.length + 1 });
 
-    await log('processed', { error: llmProvider.lastError ? `LLM: ${llmProvider.lastError}` : null });
-    return { handled: true, mode: 'ai', reply, sent_count: sent.length, llm_error: llmProvider.lastError || null };
+    await log('processed', { error: !usedWorkflow && llmProvider.lastError ? `LLM: ${llmProvider.lastError}` : null });
+    return {
+      handled: true,
+      mode: usedWorkflow ? 'workflow' : 'ai',
+      workflow_id: usedWorkflow ? workflowHandled.workflow_id : null,
+      workflow_status: usedWorkflow ? workflowHandled.status : null,
+      reply,
+      sent_count: sent.length,
+      llm_error: usedWorkflow ? null : (llmProvider.lastError || null),
+    };
   } catch (err) {
     await log('failed', { error: String(err.message || err).slice(0, 300), retry_count: (message.retry_count || 0) + 1 });
     await supabase.from('whatsapp_conversations').update({ status: 'failed', updated_at: new Date().toISOString() }).eq('id', conversation.id).in('status', ['ai_active']);

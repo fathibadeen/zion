@@ -931,7 +931,7 @@ export async function executeInternalTool({ extCode, toolName, toolInput, ctx, s
       }
       // تنفيذ تلقائي عبر المصدر (writeBack القائم) — النجاح من نتيجة المصدر فقط
       const r = await readThrough(async () => {
-        const { writeBack } = await import('../engine/integrations/sync-engine.js');
+        const { writeBack } = await import('../integrations/sync-engine.js');
         const record = {
           external_id: 'NEW-' + idem.slice(0, 8),
           data: {
@@ -970,7 +970,7 @@ export async function executeInternalTool({ extCode, toolName, toolInput, ctx, s
         return askApproval('shipment.update', { reference: toolInput.reference, summary: `تعديل ${fieldAr} إلى «${String(toolInput.new_value).slice(0, 40)}»` });
       }
       const r = await readThrough(async () => {
-        const { writeBack } = await import('../engine/integrations/sync-engine.js');
+        const { writeBack } = await import('../integrations/sync-engine.js');
         return writeBack(conn, { external_id: lastShipment?.external_id, data: { ...(lastShipment || {}), [toolInput.field]: toolInput.new_value, last_updated: new Date().toISOString() } });
       });
       if (!r || r.ok === false) return { ok: false, code: 'update_failed', honest_reply: 'تعذّر تنفيذ التعديل في نظام الشحن — لم يتغير شيء. أحوّلك لموظف.' };
@@ -988,7 +988,7 @@ export async function executeInternalTool({ extCode, toolName, toolInput, ctx, s
         return askApproval('shipment.cancel', { reference: toolInput.reference, summary: `طلب إلغاء شحنة رقم ${toolInput.reference}` });
       }
       const r = await readThrough(async () => {
-        const { writeBack } = await import('../engine/integrations/sync-engine.js');
+        const { writeBack } = await import('../integrations/sync-engine.js');
         return writeBack(conn, { external_id: lastShipment?.external_id, data: { ...(lastShipment || {}), status: 'canceled', last_updated: new Date().toISOString() } });
       });
       if (!r || r.ok === false) return { ok: false, code: 'cancel_failed', honest_reply: 'تعذّر تنفيذ الإلغاء من نظام الشحن — لم تُلغَ الشحنة. أحوّلك لموظف.' };
@@ -1006,7 +1006,7 @@ export async function executeInternalTool({ extCode, toolName, toolInput, ctx, s
         return askApproval('shipment.reschedule', { reference: toolInput.reference, summary: `تغيير موعد التوصيل إلى ${toolInput.new_date}` });
       }
       const r = await readThrough(async () => {
-        const { writeBack } = await import('../engine/integrations/sync-engine.js');
+        const { writeBack } = await import('../integrations/sync-engine.js');
         return writeBack(conn, { external_id: lastShipment?.external_id, data: { ...(lastShipment || {}), expected_delivery: toolInput.new_date, last_updated: new Date().toISOString() } });
       });
       if (!r || r.ok === false) return { ok: false, code: 'reschedule_failed', honest_reply: 'تعذّر تغيير الموعد من نظام الشحن — لم يتغير شيء. أحوّلك لموظف.' };

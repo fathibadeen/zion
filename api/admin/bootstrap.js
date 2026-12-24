@@ -20,6 +20,8 @@
 import crypto from 'node:crypto';
 import supabase from '../db-client.js';
 import { AdminApiError, adminAudit } from '../../engine/admin-auth.js';
+import { applyCors } from '../../engine/cors.js';
+import { enforceRateLimit } from '../../engine/api-rate-limit.js';
 
 const SETUP_KEY = 'admin_bootstrap_setup_token_hash';
 const USED_KEY = 'admin_bootstrap_used';
@@ -41,11 +43,11 @@ async function hasSuperAdmin() {
 
 function withApi(handler) {
   return async (req, res) => {
-    res.setHeader('Access-Control-Allow-Origin', '*');
+    applyCors(req, res);
     res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
-    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
     if (req.method === 'OPTIONS') return res.status(204).end();
     try {
+      enforceRateLimit(req, { scope: 'admin-bootstrap', limit: 30, windowMs: 60_000 });
       return await handler(req, res);
     } catch (err) {
       const status = err && err.statusCode ? err.statusCode : 500;

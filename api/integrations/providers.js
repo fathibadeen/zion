@@ -92,6 +92,33 @@ export default withApi(async (req, res) => {
       const tables = await PROVIDERS.excel_online.client.listTables(creds.access_token, { workbookId: req.query.workbook_id });
       return res.status(200).json({ tables });
     }
+    /* ---------------- Google Drive: سرد وقراءة الملفات ---------------- */
+    if (action === 'drive_files') {
+      if (!creds.access_token) return res.status(400).json({ error: 'لم يُربط حساب Google Drive بعد — أكمل OAuth أولاً' });
+      const files = await PROVIDERS.google_drive.client.listFiles(creds.access_token, { query: req.query.q || '', pageSize: req.query.limit });
+      return res.status(200).json({ files });
+    }
+    if (action === 'drive_read') {
+      if (!creds.access_token) return res.status(400).json({ error: 'لم يُربط حساب Google Drive بعد' });
+      const file = await PROVIDERS.google_drive.client.readFileText(creds.access_token, { fileId: req.query.file_id });
+      return res.status(200).json({ file });
+    }
+    /* ---------------- التقويم (Google / Outlook) ---------------- */
+    if (action === 'calendar_events') {
+      if (!creds.access_token) return res.status(400).json({ error: 'لم يُربط حساب التقويم بعد — أكمل OAuth أولاً' });
+      const client = row.provider === 'microsoft_calendar' ? PROVIDERS.microsoft_calendar.client : PROVIDERS.google_calendar.client;
+      const events = await client.listEvents(creds.access_token, {
+        calendarId: req.query.calendar_id || 'primary',
+        timeMin: req.query.time_min, timeMax: req.query.time_max, maxResults: req.query.limit,
+      });
+      return res.status(200).json({ events });
+    }
+    /* ---------------- HubSpot CRM: جهات الاتصال ---------------- */
+    if (action === 'hubspot_contacts') {
+      if (!creds.access_token) return res.status(400).json({ error: 'لم يُضف رمز HubSpot بعد' });
+      const contacts = await PROVIDERS.hubspot.client.listContacts(creds.access_token, { query: req.query.q || '', limit: req.query.limit });
+      return res.status(200).json({ contacts });
+    }
     return res.status(400).json({ error: 'إجراء غير معروف' });
   }
 
@@ -187,6 +214,35 @@ export default withApi(async (req, res) => {
         await logIntegration(supabase, { organizationId, connectionId: row.id, level: 'error', event: 'rest.test_write_failed', detail: { error: String(err.message).slice(0, 160) } });
         throw new ApiError(502, `فشل اختبار الكتابة: ${err.message}`);
       }
+    }
+
+    /* ---------------- إنشاء حدث تقويم (Google / Outlook) ---------------- */
+    if (action === 'calendar_create') {
+      if (row.provider !== 'google_calendar' && row.provider !== 'microsoft_calendar') {
+        throw new ApiError(400, 'إنشاء الحدث متاح لاتصالات التقويم فقط');
+      }
+      if (!creds.access_token) throw new ApiError(400, 'لم يُربط حساب التقويم بعد');
+      const perms = ((row.config || {})._meta || {}).permissions || [];
+      if (!perms.includes('write')) throw new ApiError(403, 'الاتصال بلا صلاحية كتابة — فعّلها من إعدادات الاتصال');
+      const client = row.provider === 'microsoft_calendar' ? PROVIDERS.microsoft_calendar.client : PROVIDERS.google_calendar.client;
+      const event = await client.createEvent(creds.access_token, {
+        calendarId: body.calendar_id || 'primary',
+        summary: body.summary, description: body.description,
+        start: body.start, end: body.end, attendees: body.attendees || [], timezone: body.timezone || 'Asia/Riyadh',
+      });
+      await logIntegration(supabase, { organizationId, connectionId: row.id, level: 'info', event: 'calendar.event_created', detail: { event_id: event.id } });
+      return res.status(200).json({ ok: true, event, message: 'أُنشئ الحدث في التقويم' });
+    }
+
+    /* ---------------- HubSpot CRM: إنشاء جهة اتصال ---------------- */
+    if (action === 'hubspot_create_contact') {
+      if (row.provider !== 'hubspot') throw new ApiError(400, 'إنشاء جهة الاتصال متاح لاتصالات HubSpot فقط');
+      if (!creds.access_token) throw new ApiError(400, 'لم يُضف رمز HubSpot بعد');
+      const perms = ((row.config || {})._meta || {}).permissions || [];
+      if (!perms.includes('write')) throw new ApiError(403, 'الاتصال بلا صلاحية كتابة — فعّلها من إعدادات الاتصال');
+      const contact = await PROVIDERS.hubspot.client.createContact(creds.access_token, body.contact || body);
+      await logIntegration(supabase, { organizationId, connectionId: row.id, level: 'info', event: 'hubspot.contact_created', detail: { contact_id: contact.id } });
+      return res.status(200).json({ ok: true, contact, message: 'أُنشئت جهة الاتصال في HubSpot' });
     }
 
     /* ---------------- تحديث بيانات اعتماد REST (مشوّرة) ---------------- */

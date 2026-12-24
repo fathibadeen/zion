@@ -11,12 +11,15 @@ import { COST_RATES } from '../../engine/index.js';
 import { realtimeRegistry } from '../../engine/realtime/session.js';
 import { runTurn } from '../../engine/realtime/turn.js';
 import { isLikelyEcho } from '../../engine/echo-guard.js';
+import { enforceRateLimit } from '../../engine/api-rate-limit.js';
+import { assertCallAllowed } from '../../engine/usage-limits.js';
+import { runLiveWorkflowTurn, triggerForCallSource } from '../../engine/workflow-runtime.js';
 import { ORPHEUS_SA_VOICES, DEFAULT_VOICE } from '../../engine/providers/tts.js';
 import { getPlatformProvider } from '../../engine/providers/platform-providers.js';
 import { transcribeUtterance, handleLiveSttAction, liveSttAvailable } from '../../engine/stt-live.js';
 import { warmTtsProvider } from '../../engine/voice-warmup.js';
 import { AccessToken } from 'livekit-server-sdk';
-import { startAgent, stopAgent, sendAgentText, livekitConfig } from '../../engine/livekit-room.js';
+import { startAgent, stopAgent, sendAgentText, livekitConfig, agentRuntimeAvailable } from '../../engine/livekit-room.js';
 
 function cors(res, origin) {
   res.setHeader('Access-Control-Allow-Origin', origin || '*');
@@ -81,6 +84,9 @@ export default async function handler(req, res) {
     if (!originAllowed(channel, origin)) return res.status(403).json({ error: 'النطاق غير مصرّح لهذا الويدجت' });
     cors(res, origin || '*');
 
+    // حدّ عام للزوار: يمنع استهلاك حصة STT/TTS أو تخمين الرمز بلا سقف
+    enforceRateLimit(req, { scope: 'widget-public', identity: channel.id, limit: 120, windowMs: 60_000 });
+
     const orgId = channel.organization_id;
 
     /* GET: إعدادات عامة بلا أسرار */
@@ -96,7 +102,7 @@ export default async function handler(req, res) {
         agent: { name: agent.name, greeting: agent.greeting, voice_id: agent.voice_id, dialect: agent.dialect },
         welcome_message: (channel.settings && channel.settings.welcome_message) || 'مرحباً! اضغط للاتصال بوكيلنا الصوتي.',
         theme: (channel.settings && channel.settings.theme) || { primary: '#10B981', dark: true },
-        engine: { stt: liveSttAvailable() ? 'deepgram-stream' : 'browser', tts: 'server', llm: 'server' },
+        engine: { stt: liveSttAvailable() ? 'deepgram-stream' : 'browser', tts: 'server', llm: 'server', livekit: agentRuntimeAvailable() },
       });
     }
 
@@ -111,6 +117,7 @@ export default async function handler(req, res) {
      * والمتصفح يبث الميكروفون مباشرة. الرمز لا يكشف أي مفتاح.
      */
     if (action === 'livekit') {
+      await assertCallAllowed(orgId);
       const { data: agent } = channel.assigned_agent_id
         ? await supabase.from('agents').select('*').eq('id', channel.assigned_agent_id).maybeSingle()
         : { data: null };
@@ -118,7 +125,10 @@ export default async function handler(req, res) {
         return res.status(409).json({ error: 'لا يوجد وكيل منشور مرتبط بالويدجت — اطلب من الشركة نشر وكيل وربطه' });
       }
       const cfg = livekitConfig();
-      if (!cfg) return res.status(503).json({ error: 'الخدمة الصوتية المباشرة غير مهيّأة حالياً' });
+      if (!cfg) return res.status(503).json({ error: 'الخدمة الصوتية المباشرة غير مهيّأة حالياً', code: 'voice_agent_unavailable', retryable: true });
+      if (!agentRuntimeAvailable()) {
+        return res.status(503).json({ error: 'المكالمة الصوتية المباشرة غير متاحة مؤقتاً على هذا الخادم. استخدم المحادثة النصية أو أعد المحاولة لاحقاً.', code: 'voice_agent_unavailable', retryable: true });
+      }
       const visitor = String(body.visitor || 'guest').slice(0, 16).replace(/[^\w-]/g, '') || 'guest';
       const identity = `visitor-${visitor}-${Math.random().toString(36).slice(2, 8)}`;
       const roomName = `widget-${orgId}-${String(agent.id).slice(0, 8)}-${Math.random().toString(36).slice(2, 8)}`;
@@ -157,6 +167,7 @@ export default async function handler(req, res) {
       if (!roomName.startsWith(`widget-${orgId}-`)) return res.status(403).json({ error: 'غرفة غير مصرّح بها' });
       const text = String(body.text || '').trim().slice(0, 800);
       if (!text) return res.status(400).json({ error: 'لا يوجد نص' });
+      await assertCallAllowed(orgId);
       const ok = sendAgentText(roomName, text);
       return res.status(ok ? 200 : 404).json({ ok, error: ok ? undefined : 'المكالمة غير نشطة' });
     }
@@ -221,6 +232,7 @@ export default async function handler(req, res) {
 
     /* بدء الجلسة — نفس مسار اختبار المتصفح (سجل مكالمة حقيقي) */
     if (action === 'start') {
+      await assertCallAllowed(orgId);
       const { data: agent } = channel.assigned_agent_id
         ? await supabase.from('agents').select('*').eq('id', channel.assigned_agent_id).maybeSingle()
         : { data: null };
@@ -289,6 +301,8 @@ export default async function handler(req, res) {
       if (!body.call_id) return res.status(400).json({ error: 'معرّف الجلسة مطلوب' });
       const utterance = String(body.utterance || '').trim();
       if (!utterance) return res.status(400).json({ error: 'لا يوجد كلام لمعالجته' });
+      // فرض حصة الخطة على كل دورة متدفقة
+      await assertCallAllowed(orgId);
       let rt = body.realtime_session_id ? realtimeRegistry.get(String(body.realtime_session_id), orgId) : null;
       if (!rt) {
         rt = realtimeRegistry.open({
@@ -346,6 +360,35 @@ export default async function handler(req, res) {
         return;
       }
 
+      // سير العمل الحيّ: مسار نشط يطابق الودجت → رد حتمي يُنطق بلا LLM
+      let workflowHandled = null;
+      try {
+        workflowHandled = await runLiveWorkflowTurn({
+          organizationId: orgId,
+          agentId: call.agent?.id || channel.assigned_agent_id || null,
+          trigger: triggerForCallSource('website_widget'),
+          text: utterance,
+          context: { call_id: body.call_id, channel: 'website_widget' },
+          callId: body.call_id,
+        });
+      } catch (wfErr) {
+        console.error('[widget] workflow:', wfErr && wfErr.message);
+      }
+      let workflowTool = null;
+      if (workflowHandled && workflowHandled.handled && workflowHandled.reply) {
+        await call.addEvent('workflow.executed', {
+          workflow_id: workflowHandled.workflow_id,
+          workflow_name: workflowHandled.workflow_name,
+          status: workflowHandled.status,
+          run_id: workflowHandled.run_id || null,
+          transferred: Boolean(workflowHandled.transferred),
+          waited_for: workflowHandled.waiting_for || null,
+        });
+        if (workflowHandled.transferred) await call.persistCall({ transfer_requested: true });
+        const wfReply = workflowHandled.reply;
+        workflowTool = { name: 'workflow', patienceMs: 1000, run: async () => ({ ok: true, speech: wfReply }) };
+      }
+
       // تاريخ المحادثة مطلوب قبل التوليد؛ أما الكتابة في السجل فليست شرطاً لبدء الصوت.
       // انتظارها كان يضيف ~1.9s مقاسة قبل أول حرف من الرد (اختبار حي).
       void Promise.all([
@@ -387,6 +430,7 @@ export default async function handler(req, res) {
           agent: call.agent,
           knowledge: call.knowledge,
           voice,
+          tool: workflowTool,
         })) {
           if (gone) break;
           if (event.type === 'audio') {
@@ -443,6 +487,7 @@ export default async function handler(req, res) {
       if (!body.call_id) return res.status(400).json({ error: 'معرّف الجلسة مطلوب' });
       const { data: call } = await supabase.from('calls').select('id, organization_id').eq('id', body.call_id).eq('organization_id', orgId).maybeSingle();
       if (!call) return res.status(404).json({ error: 'الجلسة غير موجودة' });
+      await assertCallAllowed(orgId);
       const session = await CallSession.load({ organizationId: orgId, callId: body.call_id });
       const result = await session.handleCallerUtterance({
         text: String(body.utterance || '').trim(),
@@ -472,7 +517,12 @@ export default async function handler(req, res) {
 
     return res.status(400).json({ error: 'إجراء غير معروف' });
   } catch (err) {
-    console.error('[widget]', err);
-    return res.status(500).json({ error: String(err.message || err).slice(0, 200) });
+    const status = err && err.statusCode ? err.statusCode : 500;
+    if (err && err.retryAfter) res.setHeader('Retry-After', String(err.retryAfter));
+    if (status === 402 && err.quota) {
+      return res.status(402).json({ error: String(err.message), code: err.code || 'plan_limit', quota: err.quota });
+    }
+    if (status >= 500) console.error('[widget]', err);
+    return res.status(status).json({ error: String((err && err.message) || err).slice(0, 200), code: err && err.code });
   }
 }

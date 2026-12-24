@@ -10,6 +10,41 @@ import { loadKnowledge } from './knowledge.js';
 
 const agents = new Map();
 
+/**
+ * هل يمكن تشغيل وكيل LiveKit الصوتي داخل هذه العملية؟
+ * الوكيل عملية طويلة التشغيل تستخدم @livekit/rtc-node (native addon) ولا تعمل
+ * داخل Cloudflare Worker. يُشغَّل على خادم مستقل (Node) ويبقى Worker للواجهة
+ * وإصدار الرموز وتسجيل المكالمات فقط.
+ */
+export function agentRuntimeAvailable() {
+  return process.env.ZION_WORKER !== '1' && process.env.ZION_VOICE_AGENT_RUNTIME !== 'off';
+}
+
+export function voiceRuntimeUnavailableError() {
+  const err = new Error('الوكيل الصوتي المباشر (LiveKit) يحتاج خادماً مستقلاً ولا يعمل داخل خادم الموقع. استخدم المحادثة النصية أو أعد المحاولة لاحقاً.');
+  err.statusCode = 503;
+  err.code = 'voice_agent_unavailable';
+  err.expose = true;
+  return err;
+}
+
+/**
+ * هل الغرفة مملوكة لهذه الشركة؟ يمنع إصدار رمز أو تشغيل وكيل على غرفة شركة أخرى.
+ * الأنماط الوحيدة المقبولة هي التي تنشئها المنصة فعلياً.
+ */
+export function roomBelongsToOrg(roomName, organizationId) {
+  if (!roomName || !organizationId) return false;
+  const room = String(roomName).trim();
+  const org = String(organizationId).trim();
+  if (!/^[\w.-]+$/.test(room)) return false;
+  return (
+    room.startsWith(`sawti-${org}-`) ||
+    room.startsWith(`widget-${org}-`) ||
+    room.startsWith(`org-${org}-`) ||
+    room === `sawti-${org}`
+  );
+}
+
 export function livekitConfig() {
   const url = process.env.LIVEKIT_URL;
   const apiKey = process.env.LIVEKIT_API_KEY;
@@ -182,6 +217,11 @@ export async function startAgent({ roomName, agentId, organizationId, identity =
   const cfg = livekitConfig();
   if (!cfg) throw new Error('LiveKit غير مهيّأ (LIVEKIT_URL/API_KEY/API_SECRET)');
   if (!roomName) throw new Error('roomName مطلوب');
+  // فحص البيئة قبل أي كتابة في قاعدة البيانات أو إنشاء سجل مكالمة
+  if (!agentRuntimeAvailable()) {
+    console.error('[livekit-room] startAgent refused: voice agent runtime is not available in the Sites worker');
+    throw voiceRuntimeUnavailableError();
+  }
   if (agents.has(roomName)) return { started: false, already: true, roomName };
 
   let agent = null;
@@ -202,17 +242,26 @@ export async function startAgent({ roomName, agentId, organizationId, identity =
   if (log) void sweepStaleCalls({ organizationId });
   const recorder = log ? await createCallRecorder({ organizationId, agentId, identity, source }) : null;
 
-  const ag = new LiveKitAgent({
-    ...cfg,
-    roomName,
-    agent,
-    organization,
-    knowledge,
-    onTranscript: recorder ? (speaker, text) => { void recorder.transcript(speaker, text).catch(() => {}); } : null,
-    onEvent: recorder ? (type, payload) => { void recorder.event(type, payload).catch(() => {}); } : null,
-    onBooking: recorder ? (booking) => recorder.booking(booking) : null,
-    onEnd: recorder ? () => { void recorder.end('livekit_disconnected').catch(() => {}); } : null,
-  });
+  let ag;
+  try {
+    ag = new LiveKitAgent({
+      ...cfg,
+      roomName,
+      agent,
+      organization,
+      knowledge,
+      callId: recorder ? recorder.callId : null,
+      source,
+      onTranscript: recorder ? (speaker, text) => { void recorder.transcript(speaker, text).catch(() => {}); } : null,
+      onEvent: recorder ? (type, payload) => { void recorder.event(type, payload).catch(() => {}); } : null,
+      onBooking: recorder ? (booking) => recorder.booking(booking) : null,
+      onEnd: recorder ? () => { void recorder.end('livekit_disconnected').catch(() => {}); } : null,
+    });
+  } catch (e) {
+    console.error('[livekit-room] voice runtime unavailable:', e && e.message);
+    if (recorder) void recorder.end('agent_runtime_unavailable');
+    throw voiceRuntimeUnavailableError();
+  }
   agents.set(roomName, ag);
   ag.start().catch((e) => {
     console.error('[livekit-room] agent start failed', e && e.message);

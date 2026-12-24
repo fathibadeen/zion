@@ -1,5 +1,6 @@
 import { useState, useRef } from 'react';
 import { LiveKitCall } from '../../lib/livekitCall';
+import { authHeaders } from '../../lib/api';
 import { Button } from '../ui';
 
 export default function LiveKitCallPanel({ agent, organizationId }: { agent: { id: string; name: string }; organizationId: string }) {
@@ -13,15 +14,19 @@ export default function LiveKitCallPanel({ agent, organizationId }: { agent: { i
     setStatus('connecting');
     setError(null);
     try {
-      // ابدأ الوكيل على الخادم
-      await fetch('/api/livekit/agent', {
+      // ابدأ الوكيل على الخادم — تحقق من الاستجابة قبل محاولة الاتصال بالغرفة
+      const headers = { 'Content-Type': 'application/json', ...(await authHeaders()) };
+      const startRes = await fetch('/api/livekit/agent', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers,
         body: JSON.stringify({ action: 'start', roomName, agentId: agent.id, organizationId }),
       });
+      const startData = await startRes.json().catch(() => ({} as { error?: string }));
+      if (!startRes.ok) throw new Error(startData.error || 'تعذّر بدء الوكيل الصوتي');
       const call = new LiveKitCall({
         roomName,
         identity: `visitor-${Date.now()}`,
+        organizationId,
         onState: (s) => setStatus(s === 'connected' ? 'connected' : s === 'disconnected' ? 'idle' : 'connecting'),
         onError: (m) => { setError(m); setStatus('error'); },
       });
@@ -40,8 +45,8 @@ export default function LiveKitCallPanel({ agent, organizationId }: { agent: { i
     try {
       await fetch('/api/livekit/agent', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ action: 'stop', roomName }),
+        headers: { 'Content-Type': 'application/json', ...(await authHeaders()) },
+        body: JSON.stringify({ action: 'stop', roomName, organizationId }),
       });
     } catch { /* ok */ }
     setStatus('idle');
@@ -54,6 +59,7 @@ export default function LiveKitCallPanel({ agent, organizationId }: { agent: { i
         <p className="mt-1 text-[11px] text-text-muted" dir="ltr">Room: {roomName}</p>
         <p className="mt-1 text-[11px] text-text-muted">الحالة: {status}</p>
         {error && <p className="mt-1 text-[11px] text-red-400">{error}</p>}
+        {error && <p className="mt-1 text-[11px] text-text-muted">يمكنك متابعة العمل من تبويب «المحادثة النصية» في نفس الصفحة.</p>}
       </div>
       <div className="flex gap-2">
         {status !== 'connected' ? (

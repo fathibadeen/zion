@@ -3,8 +3,8 @@ import { Link, useSearchParams } from 'react-router-dom';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { motion } from 'framer-motion';
 import {
-  AlertTriangle, Bell, CheckCircle2, Clock, Database, ExternalLink, FileSpreadsheet, Globe, Loader2, Play, RotateCw, Webhook,
-  RefreshCw, ScrollText, Settings2, ShieldCheck, Table2, Trash2, Wand2, XCircle,
+  AlertTriangle, Bell, CalendarDays, CheckCircle2, Clock, Database, ExternalLink, FileSpreadsheet, FolderOpen, Globe, Loader2, Play, RotateCw, Webhook,
+  RefreshCw, ScrollText, Settings2, ShieldCheck, Table2, Trash2, Users, Wand2, XCircle,
 } from 'lucide-react';
 import { api } from '../lib/api';
 import { useOrg } from '../contexts/OrgContext';
@@ -33,7 +33,11 @@ interface MapSuggestion { column: string; column_index?: number; field: string |
 
 const PROVIDER_META: Record<string, { label: string; icon: typeof Globe; note: string }> = {
   google_sheets: { label: 'Google Sheets', icon: FileSpreadsheet, note: 'OAuth — جداول متعددة لكل شركة' },
+  google_drive: { label: 'Google Drive', icon: FolderOpen, note: 'OAuth — سرد وقراءة الملفات النصية ومستندات Google' },
+  google_calendar: { label: 'Google Calendar', icon: CalendarDays, note: 'OAuth — قراءة الأحداث وإنشاء مواعيد' },
   excel_online: { label: 'Microsoft Excel Online', icon: Table2, note: 'OAuth — Microsoft Graph' },
+  microsoft_calendar: { label: 'Microsoft Outlook Calendar', icon: CalendarDays, note: 'OAuth — Microsoft Graph Calendar' },
+  hubspot: { label: 'HubSpot CRM', icon: Users, note: 'Private App Token — جهات الاتصال' },
   custom_api: { label: 'Custom REST API', icon: Globe, note: 'API Key / Bearer / OAuth — قراءة وكتابة' },
 };
 const STATUS_TONES: Record<string, string> = {
@@ -73,7 +77,10 @@ export default function IntegrationsHub({ tab: tabProp = 'overview' }: { tab?: s
   const { activeOrg } = useOrg();
   const [searchParams] = useSearchParams();
   // المعرف القانوني الموحّد للمزوّدين عبر الواجهة والخادم (excel_online = تبويب فقط)
-  const CANONICAL_PROVIDER: Record<string, string> = { google_sheets: 'google_sheets', excel_online: 'microsoft_excel' };
+  const CANONICAL_PROVIDER: Record<string, string> = {
+    google_sheets: 'google_sheets', google_drive: 'google_drive', google_calendar: 'google_calendar',
+    excel_online: 'microsoft_excel', microsoft_calendar: 'microsoft_calendar',
+  };
   // اللسان الفعلي من ?tab= (روابط الألسنة تعمل بلا إعادة تحميل) — والـprop احتياطي
   const tab = (searchParams.get('tab') as string) || tabProp;
   const { user } = useAuth();
@@ -116,7 +123,9 @@ export default function IntegrationsHub({ tab: tabProp = 'overview' }: { tab?: s
           <div className="flex flex-wrap items-center gap-1.5 rounded-xl border border-line bg-surface p-1">
             {[
               ['overview', 'نظرة عامة'], ['connections', 'الاتصالات'], ['google_sheets', 'Google Sheets'],
-              ['excel_online', 'Excel Online'], ['custom_api', 'Custom API'], ['mapping', 'مطابقة البيانات'],
+              ['google_drive', 'Google Drive'], ['google_calendar', 'Google Calendar'],
+              ['excel_online', 'Excel Online'], ['microsoft_calendar', 'Outlook Calendar'],
+              ['hubspot', 'HubSpot CRM'], ['custom_api', 'Custom API'], ['mapping', 'مطابقة البيانات'],
               ['webhooks', 'Webhooks'], ['history', 'تاريخ المزامنة'], ['logs', 'سجلات التكامل'],
             ].map(([k, label]) => (
               <Link key={k} to={`/app/integrations?tab=${k}`}
@@ -166,6 +175,9 @@ export default function IntegrationsHub({ tab: tabProp = 'overview' }: { tab?: s
           {(tab === 'connections') && <ConnectionsTab connections={connections} orgId={orgId} onMessage={handleMessage} />}
           {(tab === 'google_sheets' || tab === 'excel_online') && (
             <OAuthProviderTab provider={tab} connections={connections.filter((c) => c.provider === tab)} orgId={orgId} user={user?.email || ''} onMessage={handleMessage} />
+          )}
+          {['google_drive', 'google_calendar', 'microsoft_calendar', 'hubspot'].includes(tab) && (
+            <ExtendedProviderTab provider={tab} connections={connections.filter((c) => c.provider === tab)} orgId={orgId} onMessage={handleMessage} />
           )}
           {tab === 'custom_api' && <CustomApiTab connections={connections.filter((c) => c.provider === 'custom_api')} orgId={orgId} onMessage={handleMessage} />}
           {tab === 'mapping' && <MappingTab connections={connections} orgId={orgId} onMessage={handleMessage} />}
@@ -269,7 +281,7 @@ function ConnectionsTab({ connections, onMessage }: { connections: Connection[];
                   ? <span className="flex items-center gap-1 text-[10px] text-emerald-400"><ShieldCheck className="h-3 w-3" />مربوط ({c.credentials_preview.auth_type})</span>
                   : <span className="text-[10px] text-amber-400">غير مربوط</span>}
                 <span className={`rounded-full border px-2.5 py-0.5 text-[10px] font-medium ${STATUS_TONES[c.status] || STATUS_TONES.disabled}`}>{STATUS_AR[c.status] || c.status}</span>
-                <a href={`/app/integrations?tab=${c.provider === 'excel_online' ? 'excel_online' : c.provider === 'google_sheets' ? 'google_sheets' : 'custom_api'}`}><Button size="sm" variant="outline" icon={<Settings2 className="h-3.5 w-3.5" />}>إعداد</Button></a>
+                <a href={`/app/integrations?tab=${['excel_online', 'google_sheets', 'google_drive', 'google_calendar', 'microsoft_calendar', 'hubspot', 'custom_api'].includes(c.provider) ? c.provider : 'custom_api'}`}><Button size="sm" variant="outline" icon={<Settings2 className="h-3.5 w-3.5" />}>إعداد</Button></a>
                 <Button size="sm" variant="ghost" className="text-red-300" onClick={() => del.mutate(c.id)} icon={<Trash2 className="h-3.5 w-3.5" />} />
               </div>
             </div>
@@ -424,6 +436,139 @@ function OAuthProviderTab({ provider, connections, onMessage }: { provider: stri
                 )}
               </div>
             )}
+            </div>
+          ))}
+          {!connections.length && <p className="px-5 py-6 text-center text-[11.5px] text-text-muted">لا اتصالات {meta?.label} بعد.</p>}
+        </div>
+      </Card>
+    </div>
+  );
+}
+
+/* ============ Google Drive / Google Calendar / Outlook Calendar / HubSpot ============ */
+function ExtendedProviderTab({ provider, connections, onMessage }: { provider: string; connections: Connection[]; orgId: string | null; onMessage: (m: string) => void }) {
+  const { activeOrg } = useOrg();
+  const qc = useQueryClient();
+  const orgId = activeOrg?.id || null;
+  const meta = PROVIDER_META[provider];
+  const isOAuth = provider !== 'hubspot';
+  const [name, setName] = useState('');
+  const [token, setToken] = useState('');
+  const [items, setItems] = useState<{ connectionId: string; rows: { id: string; name: string }[] } | null>(null);
+
+  const start = useMutation({
+    mutationFn: () => api<{ ok: boolean; auth_url?: string; message?: string }>(`/api/integrations/oauth?provider=${provider}${orgId ? '&organization_id=' + orgId : ''}`, { method: 'POST', body: { name } }),
+    onSuccess: (r) => {
+      if (r.auth_url) {
+        onMessage('فُتحت صفحة تفويض المزوّد في نافذة جديدة — أكمل الربط هناك');
+        window.open(r.auth_url, provider.startsWith('google_') ? 'google-oauth' : 'microsoft-oauth', 'width=520,height=680');
+      } else onMessage(r.message || 'بيانات التطبيق غير مضبوطة بعد');
+    },
+    onError: (e: Error) => onMessage(e.message),
+  });
+
+  const saveToken = useMutation({
+    mutationFn: () => api<{ connection: { id: string } }>(`/api/integrations/connections${orgId ? '?organization_id=' + orgId : ''}`, {
+      method: 'POST',
+      body: { provider, name: name || 'HubSpot CRM', permissions: ['read', 'write'], status: 'enabled', credentials: { access_token: token.trim() } },
+    }),
+    onSuccess: () => {
+      onMessage('حُفظ رمز HubSpot مشفّراً داخل الخادم');
+      setName(''); setToken('');
+      qc.invalidateQueries({ queryKey: ['integrations'] });
+    },
+    onError: (e: Error) => onMessage(e.message),
+  });
+
+  const test = useMutation({
+    mutationFn: (connectionId: string) => {
+      const action = provider === 'google_drive' ? 'drive_files' : provider === 'hubspot' ? 'hubspot_contacts' : 'calendar_events';
+      return api<Record<string, unknown>>(`/api/integrations/providers?action=${action}&connection_id=${connectionId}${orgId ? '&organization_id=' + orgId : ''}`);
+    },
+    onSuccess: (r, connectionId) => {
+      const raw = (r.files || r.events || r.contacts || []) as Record<string, unknown>[];
+      const rows = raw.map((x) => ({
+        id: String(x.id || ''),
+        name: String(x.name || x.summary || [x.firstname, x.lastname].filter(Boolean).join(' ') || x.email || '—'),
+      }));
+      onMessage(rows.length ? `نجح الاتصال — ${rows.length} عنصر متاح` : 'نجح الاتصال — لا توجد عناصر متاحة لهذا الحساب');
+      setItems({ connectionId, rows });
+    },
+    onError: (e: Error) => onMessage(e.message),
+  });
+
+  return (
+    <div className="space-y-5">
+      <Card>
+        <CardHeader title={meta?.label || provider} subtitle={meta?.note} icon={meta ? <meta.icon className="h-4 w-4" /> : <Globe className="h-4 w-4" />} />
+        <div className="p-5 pt-0">
+          {isOAuth ? (
+            <>
+              <p className="text-[11.5px] leading-7 text-text-secondary">
+                يتطلب الربط OAuth حقيقياً بحساب مصرّح — الرموز تُخزّن مشفّرة داخل الخادم (AES-256-GCM) ولا تُعرض أبداً.
+              </p>
+              <div className="mt-4 flex flex-wrap items-center gap-2">
+                <input value={name} onChange={(e) => setName(e.target.value)} placeholder="اسم الاتصال (اختياري)"
+                  className="flex-1 rounded-xl border border-line bg-surface px-3.5 py-2 text-[12.5px] outline-none focus:border-accent/60" />
+                <Button onClick={() => start.mutate()} disabled={start.isPending}
+                  icon={start.isPending ? <Loader2 className="h-4 w-4 animate-spin" /> : <ShieldCheck className="h-4 w-4" />}>
+                  ربط الحساب عبر OAuth
+                </Button>
+              </div>
+            </>
+          ) : (
+            <>
+              <p className="text-[11.5px] leading-7 text-text-secondary">
+                HubSpot CRM يستخدم رمز Private App (Access Token) من إعدادات حساب HubSpot — يُخزّن مشفّراً داخل الخادم.
+              </p>
+              <div className="mt-4 flex flex-wrap items-center gap-2">
+                <input value={name} onChange={(e) => setName(e.target.value)} placeholder="اسم الاتصال (اختياري)"
+                  className="flex-1 rounded-xl border border-line bg-surface px-3.5 py-2 text-[12.5px] outline-none focus:border-accent/60" />
+                <input dir="ltr" type="password" value={token} onChange={(e) => setToken(e.target.value)} placeholder="pat-na1-…"
+                  className="flex-1 rounded-xl border border-line bg-surface px-3.5 py-2 font-mono text-[12px] outline-none focus:border-accent/60" />
+                <Button onClick={() => saveToken.mutate()} disabled={saveToken.isPending || token.trim().length < 10}
+                  icon={saveToken.isPending ? <Loader2 className="h-4 w-4 animate-spin" /> : <ShieldCheck className="h-4 w-4" />}>
+                  حفظ الرمز
+                </Button>
+              </div>
+            </>
+          )}
+          <p className="mt-2 text-[10px] text-text-muted">
+            {provider === 'google_drive' ? 'يستخدم نفس بيانات تطبيق Google OAuth — فعّل Google Drive API في مشروع Google Cloud.'
+              : provider === 'google_calendar' ? 'يستخدم نفس بيانات تطبيق Google OAuth — فعّل Google Calendar API في مشروع Google Cloud.'
+              : provider === 'microsoft_calendar' ? 'يستخدم نفس بيانات تطبيق Microsoft OAuth — صلاحية Calendars.ReadWrite.'
+              : 'أنشئ Private App في HubSpot بصلاحية crm.objects.contacts وانسخ الـAccess Token.'}
+          </p>
+        </div>
+      </Card>
+      <Card>
+        <CardHeader title="اتصالات هذا المزوّد" icon={<Database className="h-4 w-4" />} />
+        <div className="divide-y divide-line/60">
+          {connections.map((c) => (
+            <div key={c.id}>
+              <div className="flex flex-wrap items-center justify-between gap-2 px-5 py-3">
+                <div>
+                  <p className="text-[12.5px] font-semibold text-text-main">{c.name}</p>
+                  <p className="text-[10px] text-text-muted">{STATUS_AR[c.status] || c.status}{c.last_sync_at ? ` · آخر مزامنة ${new Date(c.last_sync_at).toLocaleTimeString('ar-SA')}` : ''}</p>
+                </div>
+                <Button size="sm" variant="outline" onClick={() => test.mutate(c.id)} disabled={test.isPending}
+                  icon={test.isPending ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <RefreshCw className="h-3.5 w-3.5" />}>
+                  {provider === 'google_drive' ? 'سرد الملفات' : provider === 'hubspot' ? 'قراءة جهات الاتصال' : 'قراءة الأحداث'}
+                </Button>
+              </div>
+              {items?.connectionId === c.id && (
+                <div className="border-t border-line/60 bg-surface/60 px-5 py-4">
+                  {items.rows.length === 0 ? (
+                    <p className="text-[11.5px] text-text-muted">لا عناصر متاحة.</p>
+                  ) : (
+                    <ul className="max-h-56 space-y-1 overflow-y-auto">
+                      {items.rows.slice(0, 30).map((row) => (
+                        <li key={row.id} className="truncate rounded-lg border border-line bg-surface px-3 py-1.5 text-[11.5px] text-text-main">{row.name}</li>
+                      ))}
+                    </ul>
+                  )}
+                </div>
+              )}
             </div>
           ))}
           {!connections.length && <p className="px-5 py-6 text-center text-[11.5px] text-text-muted">لا اتصالات {meta?.label} بعد.</p>}

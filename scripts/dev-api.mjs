@@ -18,11 +18,14 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 const root = path.resolve(fileURLToPath(new URL('..', import.meta.url)));
 
 // متغيّرات البيئة تُقرأ عند تحميل الدوال (api/db-client.js)، فتُحمَّل قبل أي import.
-for (const file of ['.env.local', '.env']) {
-  try {
-    process.loadEnvFile(path.join(root, file));
-  } catch {
-    /* الملف غير موجود — نكمل بمتغيّرات البيئة الحالية */
+// DEV_API_SKIP_ENV=1 يمنع تحميل .env (تستخدمه اختبارات التكامل مع قاعدة وهمية).
+if (process.env.DEV_API_SKIP_ENV !== '1') {
+  for (const file of ['.env.local', '.env']) {
+    try {
+      process.loadEnvFile(path.join(root, file));
+    } catch {
+      /* الملف غير موجود — نكمل بمتغيّرات البيئة الحالية */
+    }
   }
 }
 
@@ -60,9 +63,25 @@ async function loadHandler(file) {
   return module;
 }
 
-async function readBody(req) {
+/** حد جسم الطلب — نفس حدود engine/api-helpers (المسارات الصوتية أكبر). */
+const DEFAULT_BODY_LIMIT = 1_000_000;
+const AUDIO_BODY_LIMIT = 12_000_000;
+const AUDIO_PREFIXES = ['/api/widget/', '/api/engine/stt', '/api/engine/stream', '/api/livekit/'];
+function maxBodyBytesFor(pathname = '') {
+  return AUDIO_PREFIXES.some((prefix) => pathname.startsWith(prefix)) ? AUDIO_BODY_LIMIT : DEFAULT_BODY_LIMIT;
+}
+class BodyTooLargeError extends Error {}
+
+async function readBody(req, maxBytes = DEFAULT_BODY_LIMIT) {
+  const declared = Number(req.headers['content-length']);
+  if (Number.isFinite(declared) && declared > maxBytes) throw new BodyTooLargeError();
   const chunks = [];
-  for await (const chunk of req) chunks.push(chunk);
+  let total = 0;
+  for await (const chunk of req) {
+    total += chunk.length;
+    if (total > maxBytes) throw new BodyTooLargeError();
+    chunks.push(chunk);
+  }
   return Buffer.concat(chunks);
 }
 
@@ -160,22 +179,26 @@ const server = http.createServer(async (rawReq, rawRes) => {
     const handler = module.default;
     if (typeof handler !== 'function') throw new Error('الملف لا يصدّر دالة افتراضية');
     if (rawReq.method !== 'GET' && rawReq.method !== 'HEAD') {
-      req.body = parseBody(await readBody(rawReq), rawReq.headers['content-type']);
+      req.body = parseBody(await readBody(rawReq, maxBodyBytesFor(url.pathname)), rawReq.headers['content-type']);
     }
     await handler(req, res);
     if (!res.writableEnded) res.end();
     log(res.statusCode);
   } catch (error) {
-    const message = error && error.message ? error.message : String(error);
-    console.error(`[api] ✗ ${rawReq.method} ${url.pathname}:`, (error && error.stack) || error);
+    const tooLarge = error instanceof BodyTooLargeError;
+    const message = tooLarge
+      ? `حجم الطلب يتجاوز الحد المسموح (${Math.round(maxBodyBytesFor(url.pathname) / 1_000_000)}MB)`
+      : error && error.message ? error.message : String(error);
+    const status = tooLarge ? 413 : 500;
+    if (!tooLarge) console.error(`[api] ✗ ${rawReq.method} ${url.pathname}:`, (error && error.stack) || error);
     if (!res.headersSent) {
-      res.statusCode = 500;
+      res.statusCode = status;
       res.setHeader('Content-Type', 'application/json; charset=utf-8');
       res.end(JSON.stringify({ error: message }));
     } else if (!res.writableEnded) {
       res.end();
     }
-    log(500);
+    log(status);
   }
 });
 

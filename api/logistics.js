@@ -5,21 +5,24 @@
  */
 import supabase from './db-client.js';
 import { randomUUID } from 'crypto';
+import { applyCors } from '../engine/cors.js';
+import { enforceRateLimit } from '../engine/api-rate-limit.js';
+import { authServiceUnavailable } from '../engine/api-helpers.js';
 import {
   SHIPMENT_FIELDS, MAPPING_HINTS, autoSuggestMapping, DEFAULT_POLICIES, POLICY_LABELS,
   shipmentStatusInfo, getLogisticsSettings, searchShipments,
 } from '../engine/logistics/core.js';
 
 export default async function handler(req, res) {
-  res.setHeader('Access-Control-Allow-Origin', '*');
-  res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS');
-  res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
+  applyCors(req, res);
   if (req.method === 'OPTIONS') return res.status(204).end();
 
   try {
+    enforceRateLimit(req, { scope: 'logistics', limit: 300, windowMs: 60_000 });
     const token = req.headers.authorization?.replace('Bearer ', '');
     if (!token) return res.status(401).json({ error: 'يجب تسجيل الدخول' });
-    const { data: { user }, error: authErr } = await supabase.auth.getUser(token);
+    const { data: { user }, error: authErr } = await supabase.auth.getUser(token).catch((e) => ({ data: { user: null }, error: e }));
+    if (authErr && authServiceUnavailable(authErr)) return res.status(503).json({ error: 'تعذّر التحقق من الجلسة حالياً. أعد المحاولة بعد قليل.', code: 'db_unavailable', retryable: true });
     if (authErr || !user) return res.status(401).json({ error: 'جلسة غير صالحة' });
     const organizationId = req.query.organization_id || req.body?.organization_id;
     if (!organizationId) return res.status(400).json({ error: 'organization_id مطلوب' });

@@ -1,8 +1,9 @@
 {
-  "entrypoint": "sites.worker.js",
+  "entrypoint": "freebuff-sites-build/worker.js",
   "compatibilityDate": "2026-12-07",
+  "compatibilityFlags": ["nodejs_compat"],
   "modules": [
-    { "name": "sites.worker.js", "type": "esm", "path": "./sites.worker.js" }
+    { "name": "freebuff-sites-build/worker.js", "type": "esm", "path": "./freebuff-sites-build/worker.js" }
   ],
   "assetsDirectory": "./dist",
   "spa": true

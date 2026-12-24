@@ -6,9 +6,14 @@
   "scripts": {
     "dev": "vite",
     "dev:api": "node scripts/dev-api.mjs",
+    "tunnel": "node scripts/api-tunnel.mjs",
+    "tunnel:all": "node scripts/api-tunnel.mjs --with-api",
     "build": "tsc -b && vite build",
+    "build:worker": "node scripts/build-worker.mjs",
     "lint": "eslint .",
-    "preview": "vite preview"
+    "preview": "vite preview",
+    "test": "node --import ./engine/__tests__/setup-env.mjs --test engine/__tests__/*.test.mjs",
+    "test:e2e": "node scripts/e2e-smoke.mjs"
   },
   "dependencies": {
     "@hookform/resolvers": "^7.0.8",

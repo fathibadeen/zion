@@ -4,11 +4,15 @@
  * لا يُزوَّق شيء: السجل يعرض النتائج الفعلية بما فيها الرفض والمهل والتكرار.
  */
 import supabase from '../db-client.js';
+import { applyCors } from '../../engine/cors.js';
+import { enforceRateLimit } from '../../engine/api-rate-limit.js';
+import { authServiceUnavailable } from '../../engine/api-helpers.js';
 
 async function requireStaff(req) {
   const token = req.headers.authorization?.replace('Bearer ', '');
   if (!token) return { authorized: false, status: 401, error: 'يجب تسجيل الدخول' };
-  const { data: { user }, error } = await supabase.auth.getUser(token);
+  const { data: { user }, error } = await supabase.auth.getUser(token).catch((e) => ({ data: { user: null }, error: e }));
+  if (error && authServiceUnavailable(error)) return { authorized: false, status: 503, error: 'تعذّر التحقق من الجلسة حالياً. أعد المحاولة بعد قليل.' };
   if (error || !user) return { authorized: false, status: 401, error: 'جلسة غير صالحة' };
   const { data: staff } = await supabase
     .from('platform_staff').select('role').eq('email', user.email).maybeSingle();
@@ -19,10 +23,9 @@ async function requireStaff(req) {
 }
 
 export default async function handler(req, res) {
-  res.setHeader('Access-Control-Allow-Origin', '*');
-  res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS');
-  res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
+  applyCors(req, res);
   if (req.method === 'OPTIONS') return res.status(204).end();
+  enforceRateLimit(req, { scope: 'admin-ops', limit: 120, windowMs: 60_000 });
 
   try {
     const auth = await requireStaff(req);

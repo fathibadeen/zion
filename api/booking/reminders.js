@@ -9,15 +9,16 @@
  * 'queued' أو 'awaiting_channel' وبتفصيل dispatch:'not_sent'. لا 'success' بلا إرسال.
  */
 import supabase from '../db-client.js';
+import { applyCors } from '../../engine/cors.js';
+import { authServiceUnavailable } from '../../engine/api-helpers.js';
 import {
   REMINDER_ACTION, LOOKAHEAD_HOURS, CLINIC_REMINDER_STATUSES, CANCELLED_STATUSES,
   collectClinicReminders, collectLegacyReminders, reminderLogRow, reminderHours,
 } from '../../engine/clinic/reminders.js';
 
 export default async function handler(req, res) {
-  res.setHeader('Access-Control-Allow-Origin', '*');
+  applyCors(req, res);
   res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
-  res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
   if (req.method === 'OPTIONS') return res.status(204).end();
 
   const secret = process.env.CRON_SECRET;
@@ -25,7 +26,8 @@ export default async function handler(req, res) {
   if (secret) {
     if (auth !== `Bearer ${secret}`) return res.status(401).json({ error: 'مفتاح الجدولة مطلوب' });
   } else {
-    const { data: { user }, error } = await supabase.auth.getUser(auth.replace('Bearer ', ''));
+    const { data: { user }, error } = await supabase.auth.getUser(auth.replace('Bearer ', '')).catch((e) => ({ data: { user: null }, error: e }));
+    if (error && authServiceUnavailable(error)) return res.status(503).json({ error: 'تعذّر التحقق من الجلسة حالياً. أعد المحاولة بعد قليل.', code: 'db_unavailable', retryable: true });
     if (error || !user) return res.status(401).json({ error: 'يلزم تسجيل دخول أو ضبط CRON_SECRET' });
   }
 

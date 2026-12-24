@@ -47,9 +47,36 @@ export interface Agent {
   temperature?: number | null;
   max_tokens?: number | null;
   transfer_strategy?: string | null;
+  working_hours?: WorkingHours | null;
+  after_hours_behavior?: AfterHoursBehavior | null;
+  escalation_rules?: EscalationRule[] | null;
   created_at: string;
   updated_at?: string;
   stats?: AgentStats;
+}
+
+export interface WorkingHours {
+  enabled: boolean;
+  timezone: string;
+  days: Record<string, { start: string; end: string }[]>;
+}
+
+export interface AfterHoursBehavior {
+  mode: 'normal' | 'message' | 'transfer' | 'voicemail';
+  message?: string;
+  transfer_to?: string | null;
+}
+
+export interface EscalationRule {
+  id?: string;
+  enabled?: boolean;
+  type: 'keyword' | 'intent' | 'repeated_failures';
+  keywords?: string[];
+  intents?: string[];
+  after_failures?: number;
+  action: 'transfer' | 'message';
+  message?: string;
+  destination?: string | null;
 }
 
 export interface CallRow {
@@ -191,10 +218,31 @@ export interface DashboardData {
   engine_mode: string;
 }
 
+export interface WebKnowledgePage {
+  id: string;
+  title: string;
+  url: string;
+  agent_id?: string | null;
+  created_at?: string;
+  chunks?: string[];
+}
+
 export interface KnowledgeData {
   organization: { id: string; name: string; business_type: string | null } | null;
   profile: Record<string, string>;
   faqs: { id?: string; question: string; answer: string; keywords?: string | null }[];
+  web_pages?: WebKnowledgePage[];
+}
+
+export interface KnowledgeDocument {
+  id: string;
+  title: string;
+  filename?: string | null;
+  agent_id?: string | null;
+  mime_type?: string | null;
+  size_bytes?: number | null;
+  chunk_count?: number | null;
+  created_at?: string;
 }
 
 export interface ProviderSetting {
@@ -270,6 +318,8 @@ export interface TeamMember {
   invited_email: string | null;
   full_name?: string;
   email?: string | null;
+  invite_url?: string | null;
+  invite_expired?: boolean;
   created_at: string;
 }
 

@@ -11,6 +11,15 @@ import { ORPHEUS_SA_VOICES, DEFAULT_VOICE } from '../engine/providers/tts.js';
 const VALID_VOICES = ORPHEUS_SA_VOICES.map((v) => v.id);
 const LIFECYCLE = ['draft', 'published', 'paused', 'configuration_required', 'error'];
 
+/** status و lifecycle_status مصدر واحد: يُكتبان معاً دائماً. */
+async function writeLifecycleStatus(agentId, organizationId, status) {
+  await supabase
+    .from('agents')
+    .update({ status, lifecycle_status: status, updated_at: new Date().toISOString() })
+    .eq('id', agentId)
+    .eq('organization_id', organizationId);
+}
+
 function snapshotOf(agent) {
   return {
     name: agent.name, description: agent.description, system_prompt: agent.system_prompt,
@@ -33,7 +42,8 @@ function readiness(agent) {
 export default withApi(async (req, res) => {
   const authUser = await requireUser(req);
   const organizationId = getOrgId(req);
-  await requireMembership(authUser, organizationId);
+  const membership = await requireMembership(authUser, organizationId);
+  const canManage = membership.role === 'owner' || membership.role === 'admin';
   const q = req.query || {};
   const body = req.body || {};
 
@@ -66,10 +76,14 @@ export default withApi(async (req, res) => {
   if (!agent) throw new ApiError(404, 'الوكيل غير موجود في هذه الشركة');
 
   /* ------------------------------ النشر ------------------------------ */
+  if (['publish', 'rollback', 'set_status'].includes(body.action) && !canManage) {
+    throw new ApiError(403, 'إدارة دورة حياة الوكيل تتطلب صلاحية مالك أو مسؤول');
+  }
+
   if (body.action === 'publish') {
     const check = readiness(agent);
     if (!check.ready) {
-      await supabase.from('agents').update({ status: 'configuration_required' }).eq('id', agentId);
+      await writeLifecycleStatus(agentId, organizationId, 'configuration_required');
       throw new ApiError(400, `لا يمكن النشر — عناصر ناقصة: ${check.missing.join('، ')}`);
     }
     const { data: last } = await supabase.from('agent_versions').select('version_number').eq('agent_id', agentId).order('version_number', { ascending: false }).limit(1).maybeSingle();
@@ -91,7 +105,7 @@ export default withApi(async (req, res) => {
       .select()
       .single();
     if (error) throw new ApiError(500, 'تعذر نشر الإصدار: ' + error.message);
-    await supabase.from('agents').update({ status: 'published', updated_at: new Date().toISOString() }).eq('id', agentId);
+    await writeLifecycleStatus(agentId, organizationId, 'published');
     await audit(organizationId, authUser, 'agent.version_published', 'agent', agentId, { version: nextVersion, by: authUser.email });
     return res.status(201).json({
       ok: true,
@@ -123,7 +137,7 @@ export default withApi(async (req, res) => {
       .single();
     if (error) throw new ApiError(500, 'تعذر التراجع: ' + error.message);
     // تحديث المسودة (صف الوكيل) بمحتوى الإصدار المُستعاد
-    await supabase.from('agents').update({ ...snapshot, status: 'published', updated_at: new Date().toISOString() }).eq('id', agentId);
+    await supabase.from('agents').update({ ...snapshot, status: 'published', lifecycle_status: 'published', updated_at: new Date().toISOString() }).eq('id', agentId).eq('organization_id', organizationId);
     await audit(organizationId, authUser, 'agent.version_rolled_back', 'agent', agentId, { from: body.from_version, to: target, new_version: rolled.version_number });
     return res.status(200).json({ ok: true, version_number: rolled.version_number, restored_from: target, snapshot });
   }
@@ -132,7 +146,7 @@ export default withApi(async (req, res) => {
     const status = LIFECYCLE.includes(body.status) ? body.status : null;
     if (!status) throw new ApiError(400, `حالة غير صحيحة — المتاح: ${LIFECYCLE.join('، ')}`);
     if (status === 'published') throw new ApiError(400, 'النشر يتم عبر إجراء publish وليس تغيير الحالة مباشرة');
-    await supabase.from('agents').update({ status, updated_at: new Date().toISOString() }).eq('id', agentId);
+    await writeLifecycleStatus(agentId, organizationId, status);
     await audit(organizationId, authUser, 'agent.lifecycle_status', 'agent', agentId, { to: status });
     return res.status(200).json({ ok: true, status });
   }

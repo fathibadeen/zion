@@ -10,6 +10,7 @@ import {
   Blocks,
   Layers,
   Stethoscope,
+  Workflow,
 } from 'lucide-react';
 import { useAuth } from '../../contexts/AuthContext';
 import { useTheme } from '../../contexts/ThemeContext';
@@ -49,6 +50,8 @@ const NAV_SECTIONS: { title: string; items: { to: string; label: string; icon: a
       { to: '/app/integrations', label: 'التكاملات', icon: Blocks, end: false },
       { to: '/app/knowledge', label: 'معرفة الشركة', icon: BookOpen, end: false },
       { to: '/app/ops', label: 'الأتمتة والعمليات', icon: Wand2, end: false },
+      { to: '/app/workflows', label: 'مسارات العمل', icon: Workflow, end: false },
+      { to: '/app/reports', label: 'تقارير الأعمال', icon: BarChart3, end: false },
     ],
   },
 ];
@@ -92,6 +95,8 @@ const PAGE_TITLES: Record<string, string> = {
   '/app/usage': 'الاستهلاك والتكلفة',
   '/app/billing': 'الفوترة والدفع',
   '/app/ops': 'المساعد اللوجستي',
+  '/app/workflows': 'مسارات العمل',
+  '/app/reports': 'تقارير الأعمال',
   '/app/settings': 'الإعدادات',
 };
 
@@ -101,7 +106,7 @@ export default function AppShell() {
   const [orgMenu, setOrgMenu] = useState(false);
   const location = useLocation();
   const { user, signOut } = useAuth();
-  const { me, organizations, activeOrg, loading, createOrganization, setActiveOrg } = useOrg();
+  const { me, organizations, activeOrg, loading, error: orgError, refresh: refreshOrg, createOrganization, setActiveOrg } = useOrg();
   const { push } = useToast();
   const engineStatus = useEngineStatus(activeOrg?.id);
   const { theme, toggle } = useTheme();
@@ -130,6 +135,7 @@ export default function AppShell() {
   }
 
   if (!organizations.length) {
+    if (orgError) return <WorkspaceLoadError error={orgError} onRetry={refreshOrg} />;
     return <Onboarding onCreate={(name, type) => createOrganization(name, type).then(() => push('تم إنشاء مساحة العمل بنجاح', 'success'))} email={user?.email} />;
   }
 
@@ -340,6 +346,27 @@ export default function AppShell() {
           <Outlet />
         </main>
       </div>
+    </div>
+  );
+}
+
+/* --------------------------- خطأ تحميل مساحة العمل --------------------------- */
+function WorkspaceLoadError({ error, onRetry }: { error: string; onRetry: () => Promise<void> }) {
+  const [busy, setBusy] = useState(false);
+  const retry = async () => {
+    setBusy(true);
+    try { await onRetry(); } finally { setBusy(false); }
+  };
+  return (
+    <div className="grid-lines flex min-h-screen items-center justify-center bg-ink-950 px-4 py-10">
+      <Card className="w-full max-w-md p-7 text-center">
+        <h1 className="text-lg font-bold text-text-main">تعذّر تحميل مساحة عملك</h1>
+        <p className="mt-2 text-[13px] leading-6 text-text-muted">
+          حدث خطأ مؤقت في الاتصال بالخادم. مساحتك محفوظة، وسنعيد المحاولة تلقائياً.
+        </p>
+        <p className="mt-2 text-[11.5px] text-red-400">{error}</p>
+        <Button className="mt-5 w-full" size="lg" loading={busy} onClick={retry}>إعادة المحاولة الآن</Button>
+      </Card>
     </div>
   );
 }

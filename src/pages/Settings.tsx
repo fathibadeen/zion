@@ -1,7 +1,7 @@
 import { useState } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
 import {
-  Activity, Building2, CheckCircle2, ClipboardList, Cpu, KeyRound, Network,
+  Activity, Building2, CheckCircle2, ClipboardList, Copy, Cpu, KeyRound, Network,
   Pencil, PhoneForwarded, Plus, Server, ShieldCheck, Trash2, Users,
 } from 'lucide-react';
 import { api } from '../lib/api';
@@ -634,13 +634,34 @@ function TeamSection() {
   const [email, setEmail] = useState('');
   const [role, setRole] = useState('member');
   const [inviteError, setInviteError] = useState<string | null>(null);
+  const [lastInvite, setLastInvite] = useState<{ email: string; url: string; email_sent: boolean; email_reason?: string | null } | null>(null);
+  const [copiedId, setCopiedId] = useState<string | null>(null);
+
+  const copyLink = async (id: string, url: string) => {
+    try {
+      await navigator.clipboard.writeText(url);
+      setCopiedId(id);
+      push('نُسخ رابط الدعوة', 'success');
+      setTimeout(() => setCopiedId((prev) => (prev === id ? null : prev)), 1500);
+    } catch {
+      push('تعذر النسخ — انسخ الرابط يدوياً', 'error');
+    }
+  };
 
   const invite = async () => {
     if (!activeOrg) return;
     if (!/^[^@\\s]+@[^@\\s]+\\.[^@\\s]+$/.test(email)) { setInviteError('بريد إلكتروني غير صحيح'); return; }
     try {
-      await api('/api/team', { method: 'POST', orgId: activeOrg.id, body: { email: email.trim(), role } });
-      push('تمت إضافة العضو — سيظهر عند تسجيل دخوله بنفس البريد', 'success');
+      const res = await api<{ invite_url?: string; email_sent?: boolean; email_reason?: string | null }>('/api/team', {
+        method: 'POST', orgId: activeOrg.id, body: { email: email.trim(), role },
+      });
+      push(
+        res.email_sent
+          ? `أُرسلت الدعوة بالبريد إلى ${email.trim()}`
+          : 'أُنشئت الدعوة — البريد غير مهيّأ حالياً، انسخ رابط الدعوة وأرسله لزميلك',
+        res.email_sent ? 'success' : 'info' as 'success',
+      );
+      setLastInvite(res.invite_url ? { email: email.trim(), url: res.invite_url, email_sent: Boolean(res.email_sent), email_reason: res.email_reason } : null);
       setEmail('');
       setInviteError(null);
       queryClient.invalidateQueries({ queryKey: ['team'] });
@@ -672,9 +693,19 @@ function TeamSection() {
                 <Badge tone={member.role === 'owner' ? 'brand' : member.role === 'admin' ? 'teal' : 'slate'}>
                   {member.role === 'owner' ? 'مالك' : member.role === 'admin' ? 'مسؤول' : 'عضو'}
                 </Badge>
-                <Badge tone={member.status === 'active' ? 'brand' : 'amber'}>
-                  {member.status === 'active' ? 'نشط' : 'مدعو'}
+                <Badge tone={member.status === 'active' ? 'brand' : member.status === 'revoked' ? 'red' : 'amber'}>
+                  {member.status === 'active' ? 'نشط' : member.status === 'revoked' ? 'مرفوض' : member.invite_expired ? 'منتهية' : 'مدعو'}
                 </Badge>
+                {member.invite_url && (
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    icon={copiedId === member.id ? <CheckCircle2 className="h-4 w-4" /> : <Copy className="h-4 w-4" />}
+                    onClick={() => copyLink(member.id, member.invite_url as string)}
+                  >
+                    نسخ رابط الدعوة
+                  </Button>
+                )}
                 {member.role !== 'owner' && (
                   <Button
                     variant="ghost"
@@ -701,8 +732,10 @@ function TeamSection() {
       </Card>
 
       <Card className="mt-4 p-5">
-        <p className="mb-1 text-[13.5px] font-semibold text-text-main">إضافة عضو</p>
-        <p className="mb-3 text-[11.5px] text-text-secondary">أضف بريد زميلك — عند تسجيله الدخول بنفس البريد يدخل مساحة عمل شركتك مباشرة.</p>
+        <p className="mb-1 text-[13.5px] font-semibold text-text-main">دعوة عضو</p>
+        <p className="mb-3 text-[11.5px] text-text-secondary">
+          أضف بريد زميلك — تُرسل له دعوة بالبريد برابط قبول/رفض صالح 7 أيام. إن لم يكن مزود البريد مهيّأً نعرض لك الرابط لنسخه.
+        </p>
         <div className="flex flex-wrap items-end gap-3">
           <div className="min-w-52 flex-1">
             <Field label="البريد الإلكتروني" error={inviteError || undefined}>
@@ -717,8 +750,24 @@ function TeamSection() {
               </Select>
             </Field>
           </div>
-          <Button icon={<Plus className="h-4 w-4" />} onClick={invite}>إضافة</Button>
+          <Button icon={<Plus className="h-4 w-4" />} onClick={invite}>إرسال الدعوة</Button>
         </div>
+        {lastInvite && (
+          <div className="mt-4 rounded-xl border border-line/70 bg-ink-900/50 p-3.5">
+            <p className="mb-1.5 text-[12px] font-medium text-text-main">
+              {lastInvite.email_sent ? `أُرسلت الدعوة إلى ${lastInvite.email}` : `الدعوة إلى ${lastInvite.email} جاهزة — أرسل الرابط يدوياً`}
+            </p>
+            <div className="flex flex-wrap items-center gap-2">
+              <code dir="ltr" className="min-w-0 flex-1 truncate rounded-lg border border-line bg-surface px-2.5 py-1.5 font-mono text-[10.5px] text-text-secondary">{lastInvite.url}</code>
+              <Button size="sm" variant="outline" icon={<Copy className="h-3.5 w-3.5" />} onClick={() => copyLink('last', lastInvite.url)}>نسخ</Button>
+            </div>
+            {!lastInvite.email_sent && (
+              <p className="mt-1.5 text-[10.5px] text-text-muted">
+                إرسال البريد يحتاج ضبط RESEND_API_KEY على الخادم — الرابط يعمل بدون ذلك.
+              </p>
+            )}
+          </div>
+        )}
       </Card>
     </>
   );
