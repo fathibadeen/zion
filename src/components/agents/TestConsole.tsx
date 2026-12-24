@@ -331,7 +331,8 @@ export default function TestConsole({ agent, organizationId }: { agent: Agent; o
             void sendRef.current(text, 'deepgram');
           },
           onReady: () => setListening(true),
-          onError: (message) => {
+          onError: (err) => {
+            const message = err instanceof Error ? err.message : String(err || '');
             push(message || 'تعذر التعرف الصوتي على الخادم', 'error');
             listeningRef.current = false;
             setListening(false);

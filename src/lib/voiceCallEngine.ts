@@ -346,14 +346,20 @@ export class VoiceCallEngine {
         this.lastSttLatency = meta.durationMs;
         this.finalizeUtterance(text);
       },
-      onError: () => this.recoverStt(),
+      onError: (err) => this.recoverStt(err),
     });
     this.liveStt.attach(this.audioContext, this.mediaStream);
   }
 
   /** إعادة فتح جلسة التعرّف مع تراجع أُسّي — المكالمة لا تنتهي بفشل جلسة واحدة. */
-  private recoverStt() {
+  private recoverStt(err?: unknown) {
     if (this.ended || this.muted || !this.session) return;
+    // الخادم يعلن أن البث غير مدعوم (Sites Worker): انتقال فوري بلا محاولات ضائعة
+    const e = err as { code?: string; message?: string } | undefined;
+    if (e && (e.code === 'stt_stream_unsupported' || /غير متاح على خادم الموقع/.test(String(e.message || '')))) {
+      this.useBatchStt();
+      return;
+    }
     this.listening = false;
     if (this.sttReopenTimer) { clearTimeout(this.sttReopenTimer); this.sttReopenTimer = null; }
     this.sttRetries += 1;
@@ -461,7 +467,11 @@ export class VoiceCallEngine {
     if (!this.liveStt || this.listening) return;
     this.listening = true;
     if (!this.agentSpeaking) this.setPhase('listening', { stt: 'deepgram' });
-    void this.liveStt.start(primePcm).then((ok) => { if (!ok && this.listening) this.recoverStt(); });
+    // إن أعلن الخادم عدم دعم البث فتحوّل recoverStt إلى وضع المقطع (sttMode='batch')
+    // فلا نستدعي إعادة المحاولة هنا مجدداً وإلا عاد للوضع 'reconnecting' وعلق الاستماع.
+    void this.liveStt.start(primePcm).then((ok) => {
+      if (!ok && this.listening && this.sttMode === 'stream') this.recoverStt(new Error('stt_open_failed'));
+    });
   }
 
   stopListening() {

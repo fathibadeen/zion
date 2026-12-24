@@ -2,21 +2,37 @@ import { useSearchParams } from 'react-router-dom';
 import { useOrg } from '../contexts/OrgContext';
 import { useAgents } from '../hooks/queries';
 import TestConsole from '../components/agents/TestConsole';
+import VoiceCallPanel from '../components/agents/VoiceCallPanel';
 import LiveKitCallPanel from '../components/agents/LiveKitCallPanel';
 import { Tabs } from '../components/ui';
 import { ErrorState, PageHeader } from '../components/bits';
 import { Card, Spinner } from '../components/ui';
 import { Bot, PhoneCall, MessageSquareText } from 'lucide-react';
 import { Link } from 'react-router-dom';
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { Button } from '../components/ui';
 
 export default function AgentTestPage() {
   const [params] = useSearchParams();
-  const [mode, setMode] = useState<'text' | 'livekit'>('livekit');
+  const [mode, setMode] = useState<'call' | 'text' | 'livekit'>('call');
+  const [livekitAvailable, setLivekitAvailable] = useState(false);
   const agentId = params.get('id');
   const { activeOrg } = useOrg();
   const { data, isLoading, error, refetch } = useAgents(activeOrg?.id);
+
+  // تبويب LiveKit يظهر فقط إذا كان خادم الوكيل الصوتي المستقل متاحاً؛
+  // المسار الافتراضي مكالمة صوتية مباشرة تعمل على المحرك داخل خادم الموقع.
+  useEffect(() => {
+    let alive = true;
+    fetch('/api/health')
+      .then((r) => r.json())
+      .then((d) => {
+        const runtime = d?.checks?.voice_agent_runtime;
+        if (alive) setLivekitAvailable(Boolean(runtime) && runtime !== 'unavailable_in_worker');
+      })
+      .catch(() => {});
+    return () => { alive = false; };
+  }, []);
 
   if (error) return <ErrorState message={(error as Error).message} onRetry={() => refetch()} />;
 
@@ -52,7 +68,7 @@ export default function AgentTestPage() {
     <div>
       <PageHeader
         title={`اختبار: ${agent.name}`}
-        description="مكالمة صوتية مباشرة عبر LiveKit WebRTC بضغطة واحدة — أو محادثة نصية، عبر المحرك ووكلائك المنشورين."
+        description="مكالمة صوتية مباشرة بضغطة واحدة — أو محادثة نصية، عبر المحرك ووكلائك المنشورين."
         actions={
           <Link to={`/app/agents/edit?id=${agent.id}`}>
             <Button variant="outline" size="sm">تعديل الوكيل</Button>
@@ -60,16 +76,19 @@ export default function AgentTestPage() {
         }
       />
       <div className="mb-4">
-        <Tabs<'text' | 'livekit'>
+        <Tabs<'call' | 'text' | 'livekit'>
           tabs={[
-            { id: 'livekit', label: 'LiveKit WebRTC (افتراضي)', icon: <PhoneCall className="h-3.5 w-3.5" /> },
+            { id: 'call', label: 'مكالمة صوتية مباشرة', icon: <PhoneCall className="h-3.5 w-3.5" /> },
             { id: 'text', label: 'محادثة نصية', icon: <MessageSquareText className="h-3.5 w-3.5" /> },
+            ...(livekitAvailable ? [{ id: 'livekit' as const, label: 'LiveKit WebRTC', icon: <PhoneCall className="h-3.5 w-3.5" /> }] : []),
           ]}
           active={mode}
           onChange={setMode}
         />
       </div>
-      {mode === 'livekit' ? (
+      {mode === 'call' ? (
+        <VoiceCallPanel agent={agent} organizationId={activeOrg.id} />
+      ) : mode === 'livekit' ? (
         <LiveKitCallPanel agent={agent} organizationId={activeOrg.id} />
       ) : (
         <TestConsole agent={agent} organizationId={activeOrg.id} />

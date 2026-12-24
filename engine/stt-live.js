@@ -246,6 +246,11 @@ export async function transcribeUtterance(pcm, { sampleRate = 48000, language = 
 export async function handleLiveSttAction(action, body = {}) {
   if (action === 'stt_open') {
     if (!liveSttAvailable()) return { status: 503, body: { error: 'STT المتدفق غير مهيأ على الخادم', available: false } };
+    // في Sites Worker لا تبقى جلسة مقبس Deepgram بين الطلبات: نعلن عدم الدعم
+    // صراحةً كي ينتقل العميل فوراً إلى التعرّف بالمقطع (Deepgram REST ثم Groq).
+    if (process.env.ZION_WORKER === '1') {
+      return { status: 503, body: { error: 'التعرّف المتدفق غير متاح على خادم الموقع — يُستخدم التعرّف بالمقطع تلقائياً', available: false, unsupported: true } };
+    }
     try {
       const opened = await openLiveStream({ sampleRate: body.sample_rate, language: body.language || 'ar-SA' });
       return { status: 200, body: { ok: true, available: true, ...opened } };

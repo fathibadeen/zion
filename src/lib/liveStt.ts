@@ -29,7 +29,7 @@ export interface LiveSttOptions {
   /** نص وسيط للعرض الفوري (اختياري) */
   onPartial?: (text: string) => void;
   /** فشل غير قابل للاستمرار — على المستدعي التحويل لخطة بديلة */
-  onError?: (message: string) => void;
+  onError?: (error: unknown) => void;
   /** الجلسة فُتحت وتستقبل صوتًا */
   onReady?: () => void;
   /** التقاط مشترك مع المحرك (لا نُنشئ معالجاً ثانياً على نفس الميكروفون) */
@@ -191,7 +191,11 @@ export class LiveStt {
         sample_rate: this.capture?.sampleRate || 16000,
         language: this.opts.language || 'ar-SA',
       });
-      if (!res || res.error || !res.stream_id) throw new Error(String((res && res.error) || 'stt_open مرفوض'));
+      if (!res || res.error || !res.stream_id) {
+        const err = new Error(String((res && res.error) || 'stt_open مرفوض')) as Error & { code?: string };
+        if (res && res.unsupported) err.code = 'stt_stream_unsupported';
+        throw err;
+      }
       this.streamId = String(res.stream_id);
       this.text = '';
       this.lastPartial = '';
@@ -206,7 +210,7 @@ export class LiveStt {
       // فشل التسخين ليس فشلاً للمكالمة: الدور الأول سيحاول بدوره
       if (!this.prewarming) {
         this.listening = false;
-        this.opts.onError?.(err instanceof Error ? err.message : 'تعذر فتح جلسة التعرّف');
+        this.opts.onError?.(err instanceof Error ? err : new Error('تعذر فتح جلسة التعرّف'));
       }
       return false;
     } finally {

@@ -303,9 +303,9 @@ export default function VoiceCallPanel({ agent, organizationId }: { agent: Agent
         )}
 
         <div className="border-t border-line/60 px-5 py-2.5 text-[10.5px] leading-5 text-text-secondary">
-          STT مستمر في المتصفح (ar-SA) مع تحويل تلقائي إلى Groq Whisper على الخادم عند حجب/غياب تعرّف المتصفح ·
-          التحدث نصف-مزدوج موثوق: الميكروفون مغلق أثناء نطق الوكيل + نافذة صدى + فلترة نصية (لا يسمع الوكيل نفسه) ·
-          TTS من Groq Orpheus بجدولة بلا فواصل · المقاطعة بالطاقة: إيقاف فوري + إلغاء الجيل · مستوى الصوت من AnalyserNode حقيقي.
+          التعرّف على الكلام على الخادم: بثّ Deepgram عند توفره، وتحويل تلقائي إلى Deepgram/Groq Whisper على خادم الموقع ·
+          الرد عبر المحرك ببث صوت Groq Orpheus بجدولة بلا فواصل ·
+          المقاطعة بالطاقة: إيقاف فوري للصوت وإلغاء الجيل الجاري · مستوى الصوت من AnalyserNode حقيقي.
         </div>
       </Card>
     </div>

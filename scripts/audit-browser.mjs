@@ -79,8 +79,9 @@ try {
     if (msg.type() === 'error') consoleErrors.push(msg.text().slice(0, 240));
   });
   page.on('response', (res) => {
-    // /api/livekit/agent is expected to answer 503 on the worker (voice agent runs on a separate host)
-    if (res.status() >= 500 && !res.url().includes('/api/livekit/agent')) failedRequests.push(`${res.status()} ${res.url()}`);
+    // Expected on the Sites worker: livekit/agent 503, and stt_open 503 unsupported (client falls back to batch STT)
+    const expected = res.url().includes('/api/livekit/agent') || (res.url().includes('/api/engine/stt') && res.status() === 503);
+    if (res.status() >= 500 && !expected) failedRequests.push(`${res.status()} ${res.url()}`);
   });
 
   /* ---------- 1) Login page + wrong password error ---------- */
@@ -218,18 +219,13 @@ try {
   const testPageOk = /اختبار الوكيل/.test(testText) && !/تعذّر تحميل مساحة عملك/.test(testText);
   record('agent test page opens', testPageOk, testText.replace(/\s+/g, ' ').slice(0, 100));
   if (firstAgent) {
-    const hasModes = /المحادثة النصية|المحادثة|LiveKit/.test(testText);
-    record('agent test page offers text chat tab', hasModes);
-    const startBtn = page.getByRole('button', { name: /بدء مكالمة LiveKit/ });
-    if (await startBtn.count()) {
-      await startBtn.first().click();
-      await page.waitForTimeout(2500);
-      const panelText = await page.evaluate(() => document.body.innerText.slice(0, 1600));
-      const degradedOk = /خادماً مستقلاً|غير متاح|voice_agent_unavailable/.test(panelText) && /المحادثة النصية/.test(panelText);
-      record('LiveKit call shows clear message and text fallback when voice agent is unavailable', degradedOk, panelText.replace(/\s+/g, ' ').match(/.{0,90}خادماً مستقلاً.{0,80}/)?.[0] || '');
-    } else {
-      record('LiveKit call button present on agent test page', false, 'button not found');
-    }
+    const hasModes = /مكالمة صوتية مباشرة/.test(testText) && /محادثة نصية/.test(testText);
+    record('agent test page offers live call and text chat tabs', hasModes);
+    const callBtn = page.getByRole('button', { name: 'ابدأ المكالمة' });
+    const hasCallBtn = (await callBtn.count()) > 0;
+    record('one-click live voice call button present (default tab)', hasCallBtn);
+    // On the worker the LiveKit tab is hidden (no standalone voice agent host)
+    record('no dead LiveKit tab on the Sites worker', !/LiveKit WebRTC/.test(testText));
   } else {
     record('agent test page shows no-agent state (no agents in clinic org)', /اختر وكيلاً|لا يوجد/.test(testText));
   }
