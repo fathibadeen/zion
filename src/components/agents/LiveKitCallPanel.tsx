@@ -59,7 +59,7 @@ export default function LiveKitCallPanel({ agent, organizationId }: { agent: { i
         <p className="mt-1 text-[11px] text-text-muted" dir="ltr">Room: {roomName}</p>
         <p className="mt-1 text-[11px] text-text-muted">الحالة: {status}</p>
         {error && <p className="mt-1 text-[11px] text-red-400">{error}</p>}
-        {error && <p className="mt-1 text-[11px] text-text-muted">يمكنك متابعة العمل من تبويب «المحادثة النصية» في نفس الصفحة.</p>}
+        {error && <p className="mt-1 text-[11px] text-text-muted">يمكنك متابعة العمل من تبويب «مكالمة صوتية مباشرة» أو «محادثة نصية» في نفس الصفحة.</p>}
       </div>
       <div className="flex gap-2">
         {status !== 'connected' ? (

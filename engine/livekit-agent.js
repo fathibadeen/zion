@@ -83,6 +83,8 @@ export class LiveKitAgent {
     this.localTrack = null;
     this.running = false;
     this.idleTimer = null;
+    // في حاوية LiveKit Cloud: مهلة أقصر كي لا تُحتسب دقائق بعد انتهاء المتصل
+    this.idleTimeoutMs = Math.max(5_000, Number(process.env.LIVEKIT_IDLE_TIMEOUT_MS) || 90_000);
 
     this.agent = agent;
     this.organization = organization;
@@ -247,7 +249,7 @@ export class LiveKitAgent {
     this.idleTimer = setTimeout(() => {
       const remaining = this.room ? this.room.remoteParticipants.size : 0;
       if (remaining === 0) { console.log('[livekit-agent] idle room — stopping'); void this.stop(); }
-    }, 90_000);
+    }, this.idleTimeoutMs);
   }
 
   removeParticipant(identity) {
@@ -754,7 +756,8 @@ export class LiveKitAgent {
     try { if (this.room) await this.room.disconnect(); } catch { /* ok */ }
     this.room = null;
     this.audioSource = null;
-    if (this.onEnd) { try { this.onEnd(); } catch { /* ok */ } }
+    // await so the call record is closed in the database before the job exits
+    if (this.onEnd) { try { await this.onEnd(); } catch { /* ok */ } }
   }
 }
 

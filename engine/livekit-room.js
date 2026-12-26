@@ -5,27 +5,54 @@
  * مفتاح واحد للغرفة: لا يبدأ وكيلان على نفس الغرفة، ولا يُترك وكيل يعمل بلا غرفة.
  */
 import { LiveKitAgent } from './livekit-agent.js';
+import { AgentDispatchClient } from 'livekit-server-sdk';
 import supabase from '../api/db-client.js';
 import { loadKnowledge } from './knowledge.js';
 
 const agents = new Map();
 
+/** اسم الوكيل المسجّل في LiveKit Cloud للاستدعاء الصريح (explicit dispatch) */
+export function cloudAgentName() {
+  return process.env.LIVEKIT_AGENT_NAME || 'zion-voice';
+}
+
+/** في Worker: هل الوكيل الصوتي يعمل على LiveKit Cloud (استدعاء صريح)؟ */
+export function cloudAgentMode() {
+  return process.env.ZION_VOICE_AGENT_RUNTIME === 'cloud';
+}
+
 /**
- * هل يمكن تشغيل وكيل LiveKit الصوتي داخل هذه العملية؟
- * الوكيل عملية طويلة التشغيل تستخدم @livekit/rtc-node (native addon) ولا تعمل
- * داخل Cloudflare Worker. يُشغَّل على خادم مستقل (Node) ويبقى Worker للواجهة
- * وإصدار الرموز وتسجيل المكالمات فقط.
+ * هل المكالمة الصوتية المباشرة (LiveKit) متاحة؟
+ * - داخل عملية Node (خادم مستقل / حاوية LiveKit Cloud): نعم ما لم تُعطَّل.
+ * - داخل Sites Worker: نعم فقط في وضع 'cloud' حيث يُستدعى وكيل LiveKit Cloud
+ *   المنشور عبر AgentDispatch API؛ لا يعمل rtc-node داخل Worker.
  */
 export function agentRuntimeAvailable() {
-  return process.env.ZION_WORKER !== '1' && process.env.ZION_VOICE_AGENT_RUNTIME !== 'off';
+  if (process.env.ZION_WORKER === '1') return cloudAgentMode();
+  return process.env.ZION_VOICE_AGENT_RUNTIME !== 'off';
 }
 
 export function voiceRuntimeUnavailableError() {
-  const err = new Error('الوكيل الصوتي المباشر (LiveKit) يحتاج خادماً مستقلاً ولا يعمل داخل خادم الموقع. استخدم المحادثة النصية أو أعد المحاولة لاحقاً.');
+  const err = new Error('الوكيل الصوتي المباشر (LiveKit) غير متاح الآن. استخدم المكالمة الصوتية المباشرة أو المحادثة النصية، أو أعد المحاولة لاحقاً.');
   err.statusCode = 503;
   err.code = 'voice_agent_unavailable';
   err.expose = true;
   return err;
+}
+
+function dispatchClient() {
+  const cfg = livekitConfig();
+  if (!cfg) return null;
+  const host = cfg.url.replace(/^ws/i, 'http').replace(/\/$/, '');
+  return new AgentDispatchClient(host, cfg.apiKey, cfg.apiSecret);
+}
+
+/** يستدعي وكيل LiveKit Cloud المنشور إلى غرفة (يبدأ الحاوية عند الحاجة). */
+async function dispatchCloudAgent({ roomName, agentId, organizationId, identity, source }) {
+  const client = dispatchClient();
+  if (!client) throw new Error('LiveKit غير مهيّأ (LIVEKIT_URL/API_KEY/API_SECRET)');
+  const metadata = JSON.stringify({ roomName, agentId: agentId || null, organizationId: organizationId || null, identity: identity || 'visitor', source: source || 'agent_test' });
+  return client.createDispatch(roomName, cloudAgentName(), { metadata });
 }
 
 /**
@@ -222,6 +249,14 @@ export async function startAgent({ roomName, agentId, organizationId, identity =
     console.error('[livekit-room] startAgent refused: voice agent runtime is not available in the Sites worker');
     throw voiceRuntimeUnavailableError();
   }
+
+  // Sites Worker + وكيل LiveKit Cloud: يستدعي الوكيل المنشور؛ الحاوية نفسها
+  // تسجّل المكالمة والمقاطع في قاعدة البيانات عبر startAgent المحلي.
+  if (process.env.ZION_WORKER === '1') {
+    const dispatch = await dispatchCloudAgent({ roomName, agentId, organizationId, identity, source: source || 'agent_test' });
+    return { started: true, already: false, roomName, dispatched: true, dispatchId: dispatch.id || null };
+  }
+
   if (agents.has(roomName)) return { started: false, already: true, roomName };
 
   let agent = null;
@@ -255,7 +290,12 @@ export async function startAgent({ roomName, agentId, organizationId, identity =
       onTranscript: recorder ? (speaker, text) => { void recorder.transcript(speaker, text).catch(() => {}); } : null,
       onEvent: recorder ? (type, payload) => { void recorder.event(type, payload).catch(() => {}); } : null,
       onBooking: recorder ? (booking) => recorder.booking(booking) : null,
-      onEnd: recorder ? () => { void recorder.end('livekit_disconnected').catch(() => {}); } : null,
+      onEnd: async () => {
+        agents.delete(roomName);
+        if (recorder) {
+          try { await recorder.end('livekit_disconnected'); } catch { /* best effort */ }
+        }
+      },
     });
   } catch (e) {
     console.error('[livekit-room] voice runtime unavailable:', e && e.message);
@@ -272,6 +312,21 @@ export async function startAgent({ roomName, agentId, organizationId, identity =
 }
 
 export async function stopAgent(roomName) {
+  // Worker + وكيل سحابي: احذف الاستدعاء الصريح كي تنتهي مهمة الوكيل
+  if (process.env.ZION_WORKER === '1') {
+    const client = dispatchClient();
+    if (!client || !roomName) return { stopped: false };
+    try {
+      const list = await client.listDispatch(roomName);
+      for (const d of list || []) {
+        if (d && d.id) await client.deleteDispatch(d.id, roomName);
+      }
+      return { stopped: (list || []).length > 0 };
+    } catch (e) {
+      console.error('[livekit-room] cloud dispatch stop failed', e && e.message);
+      return { stopped: false };
+    }
+  }
   const ag = agents.get(roomName);
   if (!ag) return { stopped: false };
   agents.delete(roomName);

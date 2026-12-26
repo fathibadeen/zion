@@ -1,0 +1,11 @@
+node_modules
+.cache
+.git
+dist
+freebuff-sites-build
+artifacts
+logs
+.env
+.env.*
+!.env.example
+*.log

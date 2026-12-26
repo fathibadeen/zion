@@ -92,9 +92,21 @@
 - صفر أخطاء JavaScript، صفر 5xx غير متوقعة (فقط 503 `unsupported` المتوقعة لـ`stt_open`)، ولا أي طلب إلى `/api/livekit/agent`.
 - لقطة: `.cache/e2e-voice-call.png`، النتيجة: `.cache/audit-voice.json`.
 
+### 8) عودة LiveKit WebRTC عبر LiveKit Cloud — محدّث 2026-12-26
+
+الوكيل الصوتي صار منشوراً على LiveKit Cloud (agent `zion-voice`، المعرّف `CA_8qNxSjHQDjHG`، المنطقة `us-west`، النسخة `p9uVtkuchscY`، الحالة `Running`). Worker يستدعيه بـ`AgentDispatchClient.createDispatch` عبر `ZION_VOICE_AGENT_RUNTIME=cloud` (أُضيف السرّ في preview و production)، والحاوية (`livekit-cloud-agent/worker.mjs` + `Dockerfile`) تشغّل نفس خط أنابيب ZION وتسجّل المكالمة والمقاطع في Supabase. صفحة اختبار الوكيل عادت تعرض «LiveKit WebRTC (افتراضي)» كأول تبويب، مع بقاء «مكالمة صوتية مباشرة» و«محادثة نصية».
+
+اختبار حقيقي بمكالمة WebRTC كاملة عبر `@livekit/rtc-node` (`scripts/audit-livekit-cloud.mjs`) بصوت عربي حقيقي:
+- `POST /api/livekit/agent` → 200 `started: true`.
+- انضم `sawti-agent` للغرفة بعد نحو 5.2 ثانية؛ وصل 1917 إطار صوت (1.84MB) إلى المتصل.
+- نص المحادثة: ترحيب «مرحباً بك في عيادات النخبة، معك سارة…» ← «وش ساعة العمل في العيادة» ← «أبشر، الدوام من السبت للخميس من تسعة الصبح لين تسعة الليل.»
+- `stop` → 200 `stopped: true`، وسجل المكالمة أُغلق `completed` (35 ثانية، `livekit_disconnected`).
+- `/api/health` في الإنتاج والمعاينة: `voice_agent_runtime: "livekit_cloud"`.
+
 ## قيود وحدود معروفة
 
-- **نقل الصوت في المكالمة الصوتية ليس عبر LiveKit WebRTC**: الصوت يمرّ عبر طلبات HTTP المتدفقة إلى خادم الموقع (تعرّف بالمقطع ثم بث صوت PCM)، وليس غرفة WebRTC. وكيل LiveKit الصوتي (WebRTC) يحتاج خادماً مستقلاً (Fly.io / Railway / Render / VPS)؛ الدليل جاهز في `docs/LIVEKIT-AGENT-DEPLOY.md`. عند نشره يظهر تبويب LiveKit تلقائياً.
+- **LiveKit Cloud**: خطة Build المجانية تسمح بوكيل منشور واحد و1000 دقيقة وكيل شهرياً. زمن انضمام الوكيل 3–5 ثوانٍ لكل مكالمة. عند تعطل الوكيل السحابي أو نفاد الدقائق تبقى «مكالمة صوتية مباشرة» و«محادثة نصية» تعملان كبديل. التفاصيل في `docs/LIVEKIT-AGENT-DEPLOY.md`.
+- **المكالمة الصوتية البديلة** (تبويب «مكالمة صوتية مباشرة») ما زالت تمرّ عبر طلبات HTTP متدفقة إلى خادم الموقع وليس WebRTC؛ الودجت العام (`/api/widget/public`) يستخدم نفس استدعاء الوكيل السحابي.
 - **بثّ Deepgram الحيّ معطّل على Worker**: التعرّف يعمل بالمقطع (نحو 2 ثانية لكل جملة) بدل النص الوسيط الفوري؛ التأخير الكلي للدور نحو 2–5 ثوانٍ.
 - **بيانات العيادة**: لا توجد فروع (`clinic_branches`) أو خدمات/أطباء بعد، لذا حجز المواعيد والأوقات المتاحة لا يعمل حتى تُضاف البيانات من الواجهة.
 - **مفاتيح غير مضبوطة**: `RESEND_API_KEY` (بريد الدعوات)، `OPENAI_API_KEY` (تضمين RAG)، وبيانات OAuth لـGoogle/Microsoft (تُضبط من لوحة المدير). الميزات المرتبطة بها تعلن عدم الجاهزية بصدق.

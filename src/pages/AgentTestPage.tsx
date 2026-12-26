@@ -14,8 +14,9 @@ import { Button } from '../components/ui';
 
 export default function AgentTestPage() {
   const [params] = useSearchParams();
-  const [mode, setMode] = useState<'call' | 'text' | 'livekit'>('call');
+  const [mode, setMode] = useState<'call' | 'text' | 'livekit'>('livekit');
   const [livekitAvailable, setLivekitAvailable] = useState(false);
+  const [runtimeChecked, setRuntimeChecked] = useState(false);
   const agentId = params.get('id');
   const { activeOrg } = useOrg();
   const { data, isLoading, error, refetch } = useAgents(activeOrg?.id);
@@ -28,9 +29,11 @@ export default function AgentTestPage() {
       .then((r) => r.json())
       .then((d) => {
         const runtime = d?.checks?.voice_agent_runtime;
-        if (alive) setLivekitAvailable(Boolean(runtime) && runtime !== 'unavailable_in_worker');
+        if (!alive) return;
+        setLivekitAvailable(Boolean(runtime) && runtime !== 'unavailable_in_worker');
+        setRuntimeChecked(true);
       })
-      .catch(() => {});
+      .catch(() => { if (alive) setRuntimeChecked(true); });
     return () => { alive = false; };
   }, []);
 
@@ -68,7 +71,9 @@ export default function AgentTestPage() {
     <div>
       <PageHeader
         title={`اختبار: ${agent.name}`}
-        description="مكالمة صوتية مباشرة بضغطة واحدة — أو محادثة نصية، عبر المحرك ووكلائك المنشورين."
+        description={livekitAvailable
+          ? 'مكالمة صوتية مباشرة عبر LiveKit WebRTC بضغطة واحدة — أو محادثة نصية، عبر المحرك ووكلائك المنشورين.'
+          : 'مكالمة صوتية مباشرة بضغطة واحدة — أو محادثة نصية، عبر المحرك ووكلائك المنشورين.'}
         actions={
           <Link to={`/app/agents/edit?id=${agent.id}`}>
             <Button variant="outline" size="sm">تعديل الوكيل</Button>
@@ -78,18 +83,20 @@ export default function AgentTestPage() {
       <div className="mb-4">
         <Tabs<'call' | 'text' | 'livekit'>
           tabs={[
+            ...(livekitAvailable ? [{ id: 'livekit' as const, label: 'LiveKit WebRTC (افتراضي)', icon: <PhoneCall className="h-3.5 w-3.5" /> }] : []),
             { id: 'call', label: 'مكالمة صوتية مباشرة', icon: <PhoneCall className="h-3.5 w-3.5" /> },
             { id: 'text', label: 'محادثة نصية', icon: <MessageSquareText className="h-3.5 w-3.5" /> },
-            ...(livekitAvailable ? [{ id: 'livekit' as const, label: 'LiveKit WebRTC', icon: <PhoneCall className="h-3.5 w-3.5" /> }] : []),
           ]}
-          active={mode}
+          active={livekitAvailable ? mode : (mode === 'livekit' ? 'call' : mode)}
           onChange={setMode}
         />
       </div>
-      {mode === 'call' ? (
-        <VoiceCallPanel agent={agent} organizationId={activeOrg.id} />
-      ) : mode === 'livekit' ? (
+      {!runtimeChecked ? (
+        <Card className="flex items-center justify-center gap-2 p-8 text-sm text-text-secondary"><Spinner className="h-5 w-5" />جارٍ تجهيز غرفة الاختبار…</Card>
+      ) : livekitAvailable && mode === 'livekit' ? (
         <LiveKitCallPanel agent={agent} organizationId={activeOrg.id} />
+      ) : mode === 'call' || mode === 'livekit' ? (
+        <VoiceCallPanel agent={agent} organizationId={activeOrg.id} />
       ) : (
         <TestConsole agent={agent} organizationId={activeOrg.id} />
       )}

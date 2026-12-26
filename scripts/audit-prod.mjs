@@ -112,12 +112,20 @@ for (const [p] of checks) {
   console.log(`AUTH GET ${p.split('?')[0].padEnd(28)} ${r.status} ${String(r.ms).padStart(4)}ms${r.status >= 500 || r.status === 0 ? ' <-- FAIL' : ''}`);
 }
 
-/* 4) LiveKit agent isolation on the worker */
+/* 4) LiveKit agent: cloud dispatch when enabled, or clear 503 when not deployed */
 {
   const room = `sawti-${ORG_ID}-audit`;
   const r = await call('/api/livekit/agent', { method: 'POST', token, body: { action: 'start', roomName: room, organizationId: ORG_ID } });
-  report.livekit = { status: r.status, code: r.json?.code || null, retryable: r.json?.retryable ?? null, message: r.json?.error || null, ms: r.ms };
-  const ok = r.status === 503 && r.json?.code === 'voice_agent_unavailable' && r.json?.retryable === true;
+  report.livekit = { status: r.status, started: r.json?.started ?? null, code: r.json?.code || null, retryable: r.json?.retryable ?? null, message: r.json?.error || null, ms: r.ms };
+  let ok = false;
+  if (r.status === 200 && r.json?.started === true) {
+    const s = await call('/api/livekit/agent', { method: 'POST', token, body: { action: 'stop', roomName: room, organizationId: ORG_ID } });
+    report.livekit.stopStatus = s.status;
+    report.livekit.stopped = s.json?.stopped ?? null;
+    ok = s.status === 200;
+  } else {
+    ok = r.status === 503 && r.json?.code === 'voice_agent_unavailable' && r.json?.retryable === true;
+  }
   if (!ok) failures += 1;
   console.log('LIVEKIT_AGENT', ok ? 'PASS' : 'FAIL', JSON.stringify(report.livekit));
 }

@@ -37,7 +37,7 @@ export default async function handler(req, res) {
     deepgram_config: Boolean(process.env.DEEPGRAM_API_KEY),
     livekit_config: Boolean(process.env.LIVEKIT_URL && process.env.LIVEKIT_API_KEY && process.env.LIVEKIT_API_SECRET),
     encryption_key_config: Boolean(process.env.SAWTI_ENCRYPTION_KEY || process.env.ENCRYPTION_KEY),
-    voice_agent_runtime: isWorker ? 'unavailable_in_worker' : 'node_process',
+    voice_agent_runtime: isWorker ? (process.env.ZION_VOICE_AGENT_RUNTIME === 'cloud' ? 'livekit_cloud' : 'unavailable_in_worker') : 'node_process',
   };
   const ok = checks.db === 'ok' && checks.supabase_config;
   if (!ok) console.error(`[health] db=${db}${dbError ? ` detail=${dbError}` : ''}`);
