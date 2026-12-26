@@ -16,7 +16,6 @@ RUN chown -R node:node /app
 USER node
 
 ENV NODE_ENV=production
-ENV ZION_VOICE_AGENT_RUNTIME=node
 # End the room call quickly after the caller hangs up (LiveKit Cloud bills agent minutes)
 ENV LIVEKIT_IDLE_TIMEOUT_MS=15000
 

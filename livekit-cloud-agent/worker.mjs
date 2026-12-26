@@ -10,62 +10,56 @@
  * The entry runs the existing `LiveKitAgent` pipeline (Deepgram STT, Groq LLM,
  * Groq Orpheus TTS, VAD + barge-in, booking flow) and records the call in
  * Supabase through `startAgent({ log: true })`, exactly like the old Node host.
+ *
+ * Lifecycle: `startAgent` returns a `done` promise. It resolves after the agent
+ * stops (caller left → idle timer, room disconnected, or stopAgent was called)
+ * and the call record is closed. The entry then ends the LiveKit job with
+ * `ctx.shutdown()` so the container is not kept (or billed) after the call.
  */
 import { fileURLToPath } from 'node:url';
 import { defineAgent, ServerOptions, cli } from '@livekit/agents';
-import { startAgent, stopAgent, isAgentRunning, agentRuntimeAvailable } from '../engine/livekit-room.js';
+import { startAgent, stopAgent } from '../engine/livekit-room.js';
 
 const AGENT_NAME = process.env.LIVEKIT_AGENT_NAME || 'zion-voice';
-const MAX_JOB_MS = 2 * 60 * 60 * 1000;
+
+function parseMetadata(raw) {
+  try {
+    const meta = JSON.parse(raw || '{}');
+    return meta && typeof meta === 'object' ? meta : {};
+  } catch {
+    return {};
+  }
+}
 
 export default defineAgent({
   entry: async (ctx) => {
-    let meta = {};
-    try { meta = JSON.parse(ctx.job.metadata || '{}'); } catch { /* empty/invalid metadata */ }
+    const meta = parseMetadata(ctx.job.metadata);
     const roomName = String(meta.roomName || ctx.job.room?.name || '').trim();
-    console.log('[zion-agent] job started', JSON.stringify({
-      jobId: ctx.job.id, roomName, agentId: meta.agentId || null, organizationId: meta.organizationId || null,
-    }));
-    if (!roomName) return;
-
-    if (!agentRuntimeAvailable()) {
-      console.error('[zion-agent] voice runtime disabled in this container');
-      return;
+    if (roomName) {
+      console.log('[zion-agent] job started', JSON.stringify({
+        jobId: ctx.job.id, roomName, agentId: meta.agentId || null, organizationId: meta.organizationId || null,
+      }));
+      try {
+        const handle = await startAgent({
+          roomName,
+          agentId: meta.agentId || null,
+          organizationId: meta.organizationId || null,
+          identity: meta.identity || 'visitor',
+          source: meta.source || 'agent_test',
+          log: true,
+        });
+        // If LiveKit stops this job before the call ends, stop the agent and close the call record.
+        ctx.addShutdownCallback(async () => { await stopAgent(roomName); });
+        if (!handle.already) await handle.done;
+      } catch (e) {
+        console.error('[zion-agent] call failed', e && e.message);
+      }
+      console.log('[zion-agent] job finished', JSON.stringify({ roomName }));
+    } else {
+      console.error('[zion-agent] job skipped: no roomName in metadata');
     }
-
-    try {
-      await startAgent({
-        roomName,
-        agentId: meta.agentId || null,
-        organizationId: meta.organizationId || null,
-        identity: meta.identity || 'visitor',
-        source: meta.source || 'agent_test',
-        log: true,
-      });
-    } catch (e) {
-      console.error('[zion-agent] startAgent failed', e && e.message);
-      return;
-    }
-
-    // Keep the job alive while the room call is running; the agent stops after
-    // the caller leaves (idle timer) or on job shutdown. Always stop the agent
-    // and close the call record before the job exits.
-    await new Promise((resolve) => {
-      let closing = false;
-      const close = async () => {
-        if (closing) return;
-        closing = true;
-        clearInterval(tick);
-        clearTimeout(max);
-        try { await stopAgent(roomName); } catch (e) { console.error('[zion-agent] stopAgent failed', e && e.message); }
-        resolve();
-      };
-      const tick = setInterval(() => { if (!isAgentRunning(roomName)) void close(); }, 1000);
-      const max = setTimeout(() => { void close(); }, MAX_JOB_MS);
-      max.unref?.();
-      ctx.addShutdownCallback?.(async () => { await close(); });
-    });
-    console.log('[zion-agent] job finished', JSON.stringify({ roomName }));
+    // The call is over (or could not start). End the job now.
+    ctx.shutdown('call_ended');
   },
 });
 

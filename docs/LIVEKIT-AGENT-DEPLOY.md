@@ -8,7 +8,7 @@
 |---|---|---|
 | الواجهة، `/api/**`، إصدار رمز LiveKit، استدعاء الوكيل، إيقافه | Sites Worker (`zion-9am9ey.freebuff.site`) | تعمل |
 | المحادثة النصية والمكالمة الصوتية عبر محرك الموقع | Sites Worker | تعمل |
-| وكيل LiveKit الصوتي (WebRTC، `@livekit/rtc-node`) | LiveKit Cloud — agent `zion-voice` (`CA_8qNxSjHQDjHG`، region `us-west`، النسخة `p9uVtkuchscY`) | يعمل |
+| وكيل LiveKit الصوتي (WebRTC، `@livekit/rtc-node`) | LiveKit Cloud — agent `zion-voice` (`CA_8qNxSjHQDjHG`، region `us-west`، النسخة `d4G4cqc2Ritw`) | يعمل |
 | قاعدة البيانات والشركة والوكيل والمقاطع | Supabase + إعدادات الشركة | تعمل |
 
 ## كيف يعمل
@@ -17,7 +17,7 @@
 2. Worker (مع `ZION_VOICE_AGENT_RUNTIME=cloud`) ينفّذ `POST /api/livekit/agent` → `AgentDispatchClient.createDispatch(room, 'zion-voice', { metadata })` على LiveKit Cloud، ويرجع `{ ok: true, started: true }`. لا تُخصم حصة إلا بعد نجاح الفحص.
 3. LiveKit Cloud يستدعي حاوية الوكيل (`livekit-cloud-agent/worker.mjs`، `Dockerfile` في جذر المستودع). الـ entry يقرأ `metadata` (الشركة، الوكيل، الغرفة) ثم يشغّل خط أنابيب ZION الحالي عبر `startAgent({ log: true })`: ترحيب صوتي، Deepgram STT متدفق، Groq LLM، Groq Orpheus TTS، VAD ومقاطعة، حجز وطلب موظف، وتسجيل المكالمة والمقاطع في Supabase.
 4. المتصفح يتصل بالغرفة عبر رمز `/api/livekit/token` ويسمع صوت الوكيل مباشرة (WebRTC).
-5. عند الإنهاء: `POST /api/livekit/agent { action:'stop' }` يحذف الاستدعاء من LiveKit Cloud؛ الحاوية توقف الوكيل وتغلق سجل المكالمة (`completed`). وإذا خرج المتصل فقط، يتوقف الوكيل بعد 15 ثانية خمول (`LIVEKIT_IDLE_TIMEOUT_MS=15000`) كي لا تُستهلك دقائق إضافية.
+5. دورة الحياة: `startAgent` يعيد وعد `done` يُحلّ بعد توقف الوكيل وإغلاق سجل المكالمة (`completed`). يتوقف الوكيل في ثلاث حالات فقط: خروج المتصل (مهلة خمول 15 ثانية، `LIVEKIT_IDLE_TIMEOUT_MS=15000`)، انقطاع الغرفة، أو نداء `stopAgent`. ثم ينهي الـ entry مهمة LiveKit بـ`ctx.shutdown()` كي لا تبقى الحاوية بعد المكالمة. وإذا أوقفت LiveKit المهمة قبل نهاية المكالمة (مثل `POST /api/livekit/agent { action:'stop' }` الذي يحذف الاستدعاء)، ينفّذ `addShutdownCallback` نداء `stopAgent` فيوقف الوكيل ويغلق السجل.
 
 ## الأسرار
 
@@ -46,7 +46,12 @@ node scripts/audit-livekit-cloud.mjs
 - انضم `sawti-agent` إلى الغرفة بعد ~5.2 ثانية.
 - وصل صوت الوكيل: 1917 إطاراً، 1.84MB.
 - نص المحادثة: ترحيب «مرحباً بك في عيادات النخبة، معك سارة…» ثم سؤال المتصل، ثم رد الوكيل «أبشر، الدوام من السبت للخميس من تسعة الصبح لين تسعة الليل.»
-- `POST /api/livekit/agent { action:'stop' }` → 200 `stopped: true`، وسجل المكالمة أُغلق `completed` (المدة 35 ثانية، `hangup_cause: livekit_disconnected`).
+- `POST /api/livekit/agent { action:'stop' }` → 200 `stopped: true`، وسجل المكالمة أُغلق `completed` (`hangup_cause: livekit_disconnected`).
+
+اختبار دورة الحياة بعد التبسيط (النسخة `d4G4cqc2Ritw`، 2026-12-26):
+- خروج المتصل بلا `stop`: أُغلق السجل `completed` بعد 15 ثانية (مهلة الخمول)، والمدة المسجلة 16 ثانية.
+- سجلات الحاوية أظهرت `[zion-agent] job started` ثم `[zion-agent] job finished` في المكالمتين، أي أن المهمة انتهت بعد المكالمة.
+- عند `stop` الصريح: تُحذف المهمة من LiveKit Cloud، وينتظر إطار LiveKit حتى 15 ثانية قبل تشغيل `addShutdownCallback`، ثم يُغلق السجل.
 
 ## ملاحظات وحدود
 

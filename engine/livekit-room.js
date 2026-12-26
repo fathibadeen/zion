@@ -277,6 +277,8 @@ export async function startAgent({ roomName, agentId, organizationId, identity =
   if (log) void sweepStaleCalls({ organizationId });
   const recorder = log ? await createCallRecorder({ organizationId, agentId, identity, source }) : null;
 
+  let resolveDone;
+  const done = new Promise((resolve) => { resolveDone = resolve; });
   let ag;
   try {
     ag = new LiveKitAgent({
@@ -290,11 +292,12 @@ export async function startAgent({ roomName, agentId, organizationId, identity =
       onTranscript: recorder ? (speaker, text) => { void recorder.transcript(speaker, text).catch(() => {}); } : null,
       onEvent: recorder ? (type, payload) => { void recorder.event(type, payload).catch(() => {}); } : null,
       onBooking: recorder ? (booking) => recorder.booking(booking) : null,
-      onEnd: async () => {
+      onEnd: async (reason = 'livekit_disconnected') => {
         agents.delete(roomName);
         if (recorder) {
-          try { await recorder.end('livekit_disconnected'); } catch { /* best effort */ }
+          try { await recorder.end(reason); } catch { /* best effort */ }
         }
+        resolveDone();
       },
     });
   } catch (e) {
@@ -303,12 +306,11 @@ export async function startAgent({ roomName, agentId, organizationId, identity =
     throw voiceRuntimeUnavailableError();
   }
   agents.set(roomName, ag);
-  ag.start().catch((e) => {
+  ag.start().catch(async (e) => {
     console.error('[livekit-room] agent start failed', e && e.message);
-    agents.delete(roomName);
-    if (recorder) void recorder.end('agent_failed');
+    await ag.stop('agent_failed').catch(() => {});
   });
-  return { started: true, already: false, roomName, callId: recorder ? recorder.callId : null };
+  return { started: true, already: false, roomName, callId: recorder ? recorder.callId : null, done };
 }
 
 export async function stopAgent(roomName) {
@@ -332,10 +334,6 @@ export async function stopAgent(roomName) {
   agents.delete(roomName);
   try { await ag.stop(); } catch { /* ok */ }
   return { stopped: true };
-}
-
-export function isAgentRunning(roomName) {
-  return agents.has(roomName);
 }
 
 /** نص مكتوب من المتصفح → نفس دورة محادثة الوكيل الصوتية. */

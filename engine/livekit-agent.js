@@ -82,8 +82,9 @@ export class LiveKitAgent {
     this.audioSource = null;
     this.localTrack = null;
     this.running = false;
+    this.stopped = false;
     this.idleTimer = null;
-    // في حاوية LiveKit Cloud: مهلة أقصر كي لا تُحتسب دقائق بعد انتهاء المتصل
+    // في حاوية LiveKit Cloud: مهلة أقصر (LIVEKIT_IDLE_TIMEOUT_MS=15000) كي لا تُحتسب دقائق بعد انتهاء المتصل
     this.idleTimeoutMs = Math.max(5_000, Number(process.env.LIVEKIT_IDLE_TIMEOUT_MS) || 90_000);
 
     this.agent = agent;
@@ -227,6 +228,8 @@ export class LiveKitAgent {
       } catch { /* ليست رسالة JSON صالحة */ }
     });
     await this.room.connect(this.url, jwt, { autoSubscribe: true });
+    // انقطاع الغرفة (شبكة/رمز) ينهي المكالمة بدل ترك الوكيل يعمل بلا غرفة
+    this.room.on(RoomEvent.Disconnected, () => { if (this.running) void this.stop('room_disconnected'); });
 
     this.audioSource = new AudioSource(TTS_SAMPLE_RATE, 1);
     this.localTrack = LocalAudioTrack.createAudioTrack('agent-voice', this.audioSource);
@@ -736,7 +739,9 @@ export class LiveKitAgent {
     }
   }
 
-  async stop() {
+  async stop(reason = 'livekit_disconnected') {
+    if (this.stopped) return;
+    this.stopped = true;
     if (this.idleTimer) { clearTimeout(this.idleTimer); this.idleTimer = null; }
     this.running = false;
     for (const [, st] of this.participants) {
@@ -757,7 +762,7 @@ export class LiveKitAgent {
     this.room = null;
     this.audioSource = null;
     // await so the call record is closed in the database before the job exits
-    if (this.onEnd) { try { await this.onEnd(); } catch { /* ok */ } }
+    if (this.onEnd) { try { await this.onEnd(reason); } catch { /* ok */ } }
   }
 }
 
