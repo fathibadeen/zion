@@ -31,6 +31,9 @@ const TTS_SAMPLE_RATE = ORPHEUS_SA_SAMPLE_RATE;
 const SILENCE_THRESHOLD = 0.015;
 const LOW_CONFIDENCE = 0.45;
 const MAX_CLARIFY = 2;
+// نافذة الصدى: بعد توقف صوت الوكيل بقليل قد يعود صوته من مكبر المتصل إلى الميكروفون
+const ECHO_TAIL_MS = 700;
+const ECHO_TEXT_TAIL_MS = 2500;
 
 function rmsPcm(pcm) {
   if (!pcm || !pcm.length) return 0;
@@ -281,6 +284,7 @@ export class LiveKitAgent {
       callerSpeechAt: 0,
       // هل أنهى المتصل جملته (speech_final/UtteranceEnd) وما زالت بانتظار دور الوكيل؟
       utteranceDone: false,
+      lastKeepAliveAt: 0,
       running: true,
     };
     this.participants.set(identity, state);
@@ -298,14 +302,22 @@ export class LiveKitAgent {
           if (!this.running || !state.running) break;
           const arr = frame.data; // Int16Array
           const buf = Buffer.from(arr.buffer, arr.byteOffset, arr.byteLength);
-          if (stt) stt.sendAudio(buf);
-
+          const now = Date.now();
           const energy = rmsPcm(arr);
-          // كتم الصدى: ما دام الوكيل يتكلم، الصوت الوارد الأضعف من صوتنا الصادر
-          // بمرتين هو سماع المتصل لنا لا كلام منه. لا يُحسب كلاماً ولا مقاطعة.
-          const echoLikely = this.agentSpeaking && this.lastOutputRms > 0.01 && energy < this.lastOutputRms * 2;
+          // كتم الصدى: أثناء كلام الوكيل وبعيد انتهائه بقليل (ECHO_TAIL_MS) قد يعود
+          // صوته من مكبر المتصل إلى الميكروفون. الصوت الأضعف من صوتنا الصادر بمرتين
+          // يُعدّ صدى: لا يُرسل إلى STT ولا يُحسب كلاماً من المتصل ولا مقاطعة.
+          const echoWindow = this.agentSpeaking || (this.lastOutputAt > 0 && now - this.lastOutputAt < ECHO_TAIL_MS);
+          const echoLikely = echoWindow && this.lastOutputRms > 0.01 && energy < this.lastOutputRms * 2;
+          if (stt) {
+            if (!echoLikely) stt.sendAudio(buf);
+            else if (now - state.lastKeepAliveAt > 3000) {
+              state.lastKeepAliveAt = now;
+              try { stt.keepAlive(); } catch { /* ok */ }
+            }
+          }
           const callerTalking = energy > SILENCE_THRESHOLD && !echoLikely;
-          if (callerTalking) state.callerSpeechAt = Date.now();
+          if (callerTalking) state.callerSpeechAt = now;
           const vad = state.segmenter.push({ speech: callerTalking, energy }, this.agentSpeaking);
           if (vad && vad.type === 'barge_in' && this.agentSpeaking && !this._greetingActive && (Date.now() - this.agentSpeechStartedAt) > 1500) {
             console.log('[livekit-agent] barge-in after', Date.now() - this.agentSpeechStartedAt, 'ms of agent speech');
@@ -338,14 +350,18 @@ export class LiveKitAgent {
    * مقارنة مستوى الصوت وحدها كانت ترفض كلام المتصل أثناء دور الوكيل.
    */
   isLikelyEcho(state, text = '') {
-    if (!this.agentSpeaking || !this.lastOutputAt || Date.now() - this.lastOutputAt > 400) return false;
-    if (state.callerSpeechAt && Date.now() - state.callerSpeechAt < 1200) return false;
+    const now = Date.now();
+    // يشمل ما بعد انتهاء كلام الوكيل: Deepgram يرسل النص النهائي متأخراً عن الصوت.
+    // بلا صوت صادر حديثاً لا يمكن أن يكون النص صدى (مثلاً أثناء توليد الرد قبل TTS).
+    if (!this.lastOutputAt || now - this.lastOutputAt > ECHO_TEXT_TAIL_MS) return false;
     const words = normalizeArabicText(text).split(/\s+/).filter((w) => w.length > 1);
     const spoken = new Set(normalizeArabicText(this.agentAudioText).split(/\s+/).filter(Boolean));
-    if (!spoken.size) return true;
+    if (!spoken.size) return false;
     if (!words.length) return true;
     const hits = words.filter((w) => spoken.has(w)).length / words.length;
-    return hits >= 0.6;
+    // كلام متصل حقيقي حديث يرفع العتبة كي لا تُرفض أسئلته التي تعيد كلمات الوكيل
+    const recentCaller = state.callerSpeechAt && now - state.callerSpeechAt < 1200;
+    return hits >= (recentCaller ? 0.75 : 0.6);
   }
 
   async consumeSttEvents(state) {
@@ -362,7 +378,7 @@ export class LiveKitAgent {
         } else if (ev.type === 'final') {
           if (ev.text) {
             // نص يصل أثناء دور الوكيل لا يُهمل: إن لم يكن صدى نُبقيه للتكملة
-            if (this.agentSpeaking && this.isLikelyEcho(state, ev.text)) continue;
+            if (this.isLikelyEcho(state, ev.text)) continue;
             // الأرقام وحدها ليست ضجيجاً: العميل قد يقول الجوال أو الوقت أرقاماً فقط
             if (looksLikeNoise(ev.text) && !/\p{Nd}/u.test(ev.text)) {
               this.maybeClarify('noise');
@@ -684,7 +700,8 @@ export class LiveKitAgent {
     this.abortController = ac;
     this.agentSpeaking = true;
     this.agentSpeechStartedAt = Date.now();
-    this.agentAudioText = '';
+    // نص المنطوق للمقارنة مع الصدى (الترحيب والردود القصيرة بلا LLM)
+    this.agentAudioText = String(text).slice(-500);
     if (isGreeting) this._greetingActive = true;
     const pipeline = createOrpheusPipeline({
       tts: this.tts,
@@ -720,7 +737,8 @@ export class LiveKitAgent {
     const out = new Int16Array(pcmBuffer.buffer, pcmBuffer.byteOffset, Math.floor(pcmBuffer.byteLength / 2));
     let sum = 0;
     for (let i = 0; i < out.length; i += 16) { const v = out[i] / 32768; sum += v * v; }
-    this.lastOutputRms = Math.sqrt(sum / Math.max(1, Math.ceil(out.length / 16)));
+    // تنعيم المستوى: آخر مقطع قد يكون صمتاً قصيراً فلا نفقد مستوى الصوت الصادر
+    this.lastOutputRms = Math.max(Math.sqrt(sum / Math.max(1, Math.ceil(out.length / 16))), this.lastOutputRms * 0.95);
     this.lastOutputAt = Date.now();
     const samples = new Int16Array(pcmBuffer.buffer, pcmBuffer.byteOffset, Math.floor(pcmBuffer.byteLength / 2));
     const frameSamples = Math.max(1, Math.floor(sampleRate * 0.02));

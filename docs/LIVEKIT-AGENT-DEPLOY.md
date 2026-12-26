@@ -8,7 +8,7 @@
 |---|---|---|
 | الواجهة، `/api/**`، إصدار رمز LiveKit، استدعاء الوكيل، إيقافه | Sites Worker (`zion-9am9ey.freebuff.site`) | تعمل |
 | المحادثة النصية والمكالمة الصوتية عبر محرك الموقع | Sites Worker | تعمل |
-| وكيل LiveKit الصوتي (WebRTC، `@livekit/rtc-node`) | LiveKit Cloud — agent `zion-voice` (`CA_8qNxSjHQDjHG`، region `us-west`، النسخة `rTBe6k7UgQHJ`) | يعمل |
+| وكيل LiveKit الصوتي (WebRTC، `@livekit/rtc-node`) | LiveKit Cloud — agent `zion-voice` (`CA_8qNxSjHQDjHG`، region `us-west`، النسخة `W5pUyvQU3c6q`) | يعمل |
 | قاعدة البيانات والشركة والوكيل والمقاطع | Supabase + إعدادات الشركة | تعمل |
 
 ## كيف يعمل
@@ -61,6 +61,12 @@ node scripts/audit-livekit-cloud.mjs
 - `action:'livekit_text'` → 200 ورد الوكيل صوتياً ونصياً على السؤال المكتوب.
 - `action:'livekit_transcripts'` → 200 و6 مقاطع.
 - `action:'livekit_stop'` → 200 `stopped: true`، والسجل `completed` (المدة 22 ثانية، `source: website_widget`).
+
+## كتم الصدى (صوت الوكيل يعود من مكبر المتصل)
+
+- أثناء كلام الوكيل وبعد انتهائه بـ`ECHO_TAIL_MS=700ms` لا يُرسل الصوت الأضعف من الصوت الصادر بمرتين إلى Deepgram (مع `keepAlive` كل 3 ثوانٍ)، ولا يُحسب كلاماً من المتصل ولا مقاطعة.
+- النص النهائي الذي يصل خلال `ECHO_TEXT_TAIL_MS=2500ms` من آخر صوت صادر ويشبه كلام الوكيل (60% من الكلمات، أو 75% إذا سُمع كلام متصل حديث) يُهمل ولا يدخل `currentText`. الترحيب والردود القصيرة صارت تضع نصها في `agentAudioText` للمقارنة.
+- اختبار الصدى: زائر يعيد صوت الوكيل إلى الميكروفون بمقدار 0.6 و3.0 من مستوى الصوت. قبل الإصلاح: ترجمة نص المتصل «حياك معك نوره من مسرور». بعد الإصلاح (النسخة `W5pUyvQU3c6q`): لا نص متصل مزيف ولا رد على الصدى؛ المكالمة العادية (سؤال صوتي + `livekit_text`) ما زالت تعمل.
 
 ## ملاحظات وحدود
 
