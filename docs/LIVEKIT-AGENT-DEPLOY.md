@@ -8,7 +8,7 @@
 |---|---|---|
 | الواجهة، `/api/**`، إصدار رمز LiveKit، استدعاء الوكيل، إيقافه | Sites Worker (`zion-9am9ey.freebuff.site`) | تعمل |
 | المحادثة النصية والمكالمة الصوتية عبر محرك الموقع | Sites Worker | تعمل |
-| وكيل LiveKit الصوتي (WebRTC، `@livekit/rtc-node`) | LiveKit Cloud — agent `zion-voice` (`CA_8qNxSjHQDjHG`، region `us-west`، النسخة `d4G4cqc2Ritw`) | يعمل |
+| وكيل LiveKit الصوتي (WebRTC، `@livekit/rtc-node`) | LiveKit Cloud — agent `zion-voice` (`CA_8qNxSjHQDjHG`، region `us-west`، النسخة `rTBe6k7UgQHJ`) | يعمل |
 | قاعدة البيانات والشركة والوكيل والمقاطع | Supabase + إعدادات الشركة | تعمل |
 
 ## كيف يعمل
@@ -17,7 +17,8 @@
 2. Worker (مع `ZION_VOICE_AGENT_RUNTIME=cloud`) ينفّذ `POST /api/livekit/agent` → `AgentDispatchClient.createDispatch(room, 'zion-voice', { metadata })` على LiveKit Cloud، ويرجع `{ ok: true, started: true }`. لا تُخصم حصة إلا بعد نجاح الفحص.
 3. LiveKit Cloud يستدعي حاوية الوكيل (`livekit-cloud-agent/worker.mjs`، `Dockerfile` في جذر المستودع). الـ entry يقرأ `metadata` (الشركة، الوكيل، الغرفة) ثم يشغّل خط أنابيب ZION الحالي عبر `startAgent({ log: true })`: ترحيب صوتي، Deepgram STT متدفق، Groq LLM، Groq Orpheus TTS، VAD ومقاطعة، حجز وطلب موظف، وتسجيل المكالمة والمقاطع في Supabase.
 4. المتصفح يتصل بالغرفة عبر رمز `/api/livekit/token` ويسمع صوت الوكيل مباشرة (WebRTC).
-5. دورة الحياة: `startAgent` يعيد وعد `done` يُحلّ بعد توقف الوكيل وإغلاق سجل المكالمة (`completed`). يتوقف الوكيل في ثلاث حالات فقط: خروج المتصل (مهلة خمول 15 ثانية، `LIVEKIT_IDLE_TIMEOUT_MS=15000`)، انقطاع الغرفة، أو نداء `stopAgent`. ثم ينهي الـ entry مهمة LiveKit بـ`ctx.shutdown()` كي لا تبقى الحاوية بعد المكالمة. وإذا أوقفت LiveKit المهمة قبل نهاية المكالمة (مثل `POST /api/livekit/agent { action:'stop' }` الذي يحذف الاستدعاء)، ينفّذ `addShutdownCallback` نداء `stopAgent` فيوقف الوكيل ويغلق السجل.
+5. دورة الحياة: `startAgent` يعيد وعد `done` يُحلّ بعد توقف الوكيل وإغلاق سجل المكالمة (`completed` + حدث `session.ended`). يتوقف الوكيل في ثلاث حالات فقط: خروج المتصل (مهلة خمول 15 ثانية، `LIVEKIT_IDLE_TIMEOUT_MS=15000`)، انقطاع الغرفة، أو نداء `stopAgent`. الـ entry يسجّل `done.then(() => ctx.shutdown())` ثم يعود فوراً؛ فتبقى المهمة حية حتى نهاية المكالمة ثم تُغلق بلا انتظار. وإذا أوقفت LiveKit المهمة قبل نهاية المكالمة (مثل `livekit_stop` أو `POST /api/livekit/agent { action:'stop' }` الذي يحذف الاستدعاء)، ينفّذ `addShutdownCallback` نداء `stopAgent` فوراً فيوقف الوكيل ويغلق السجل.
+6. مسار الويدجت: `POST /api/widget/public { action:'livekit' }` ينشئ سجل المكالمة في Sites Worker قبل الاستدعاء ويعيد `call_id` للويدجت، ويمرّر المعرّف في `metadata`؛ الحاوية تكتب المقاطع والأحداث في السجل نفسه بلا صف جديد. النص المكتوب (`livekit_text`) يُرسل عبر قناة بيانات الغرفة (`RoomServiceClient.sendData`) لأن الوكيل ليس داخل Worker.
 
 ## الأسرار
 
@@ -48,10 +49,18 @@ node scripts/audit-livekit-cloud.mjs
 - نص المحادثة: ترحيب «مرحباً بك في عيادات النخبة، معك سارة…» ثم سؤال المتصل، ثم رد الوكيل «أبشر، الدوام من السبت للخميس من تسعة الصبح لين تسعة الليل.»
 - `POST /api/livekit/agent { action:'stop' }` → 200 `stopped: true`، وسجل المكالمة أُغلق `completed` (`hangup_cause: livekit_disconnected`).
 
-اختبار دورة الحياة بعد التبسيط (النسخة `d4G4cqc2Ritw`، 2026-12-26):
-- خروج المتصل بلا `stop`: أُغلق السجل `completed` بعد 15 ثانية (مهلة الخمول)، والمدة المسجلة 16 ثانية.
-- سجلات الحاوية أظهرت `[zion-agent] job started` ثم `[zion-agent] job finished` في المكالمتين، أي أن المهمة انتهت بعد المكالمة.
-- عند `stop` الصريح: تُحذف المهمة من LiveKit Cloud، وينتظر إطار LiveKit حتى 15 ثانية قبل تشغيل `addShutdownCallback`، ثم يُغلق السجل.
+اختبار دورة الحياة (النسخة `rTBe6k7UgQHJ`، 2026-12-26):
+- خروج المتصل بلا `stop`: أُغلق السجل `completed` بعد 15 ثانية (مهلة الخمول)، مع حدث `session.ended`.
+- عند `stop` الصريح: أُغلق السجل بعد 98ms من الطلب، مع حدث `session.ended` (قبل الإصلاح كان الإطار ينتظر 15 ثانية وقد يُقطع الإدخال).
+- سجلات الحاوية أظهرت `job started` ثم `job ready` لكل مهمة.
+
+اختبار مكالمة الويدجت الكامل (`node scripts/audit-widget-livekit.mjs`) على الإنتاج:
+- `GET /api/widget/public` → `engine.livekit: true` للوكيل «نورة».
+- `action:'livekit'` → 201 مع `room_name` و`token` و`call_id` (نفس معرّف سجل المكالمة النهائي، بلا صف مكرر).
+- الزائر انضم بعد ~2 ثانية، والوكيل `sawti-agent` بعد ~4.2 ثانية؛ وصل 1.27MB صوتاً، ووصلت الترجمة عبر قناة البيانات (ترحيب، سؤال الزائر، رد الوكيل).
+- `action:'livekit_text'` → 200 ورد الوكيل صوتياً ونصياً على السؤال المكتوب.
+- `action:'livekit_transcripts'` → 200 و6 مقاطع.
+- `action:'livekit_stop'` → 200 `stopped: true`، والسجل `completed` (المدة 22 ثانية، `source: website_widget`).
 
 ## ملاحظات وحدود
 

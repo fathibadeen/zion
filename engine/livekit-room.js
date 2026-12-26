@@ -5,7 +5,7 @@
  * مفتاح واحد للغرفة: لا يبدأ وكيلان على نفس الغرفة، ولا يُترك وكيل يعمل بلا غرفة.
  */
 import { LiveKitAgent } from './livekit-agent.js';
-import { AgentDispatchClient } from 'livekit-server-sdk';
+import { AgentDispatchClient, RoomServiceClient, DataPacket_Kind } from 'livekit-server-sdk';
 import supabase from '../api/db-client.js';
 import { loadKnowledge } from './knowledge.js';
 
@@ -40,18 +40,22 @@ export function voiceRuntimeUnavailableError() {
   return err;
 }
 
+function livekitHost() {
+  const cfg = livekitConfig();
+  return cfg ? cfg.url.replace(/^ws/i, 'http').replace(/\/$/, '') : '';
+}
+
 function dispatchClient() {
   const cfg = livekitConfig();
   if (!cfg) return null;
-  const host = cfg.url.replace(/^ws/i, 'http').replace(/\/$/, '');
-  return new AgentDispatchClient(host, cfg.apiKey, cfg.apiSecret);
+  return new AgentDispatchClient(livekitHost(), cfg.apiKey, cfg.apiSecret);
 }
 
 /** يستدعي وكيل LiveKit Cloud المنشور إلى غرفة (يبدأ الحاوية عند الحاجة). */
-async function dispatchCloudAgent({ roomName, agentId, organizationId, identity, source }) {
+async function dispatchCloudAgent({ roomName, agentId, organizationId, identity, source, callId }) {
   const client = dispatchClient();
   if (!client) throw new Error('LiveKit غير مهيّأ (LIVEKIT_URL/API_KEY/API_SECRET)');
-  const metadata = JSON.stringify({ roomName, agentId: agentId || null, organizationId: organizationId || null, identity: identity || 'visitor', source: source || 'agent_test' });
+  const metadata = JSON.stringify({ roomName, agentId: agentId || null, organizationId: organizationId || null, identity: identity || 'visitor', source: source || 'agent_test', callId: callId || null });
   return client.createDispatch(roomName, cloudAgentName(), { metadata });
 }
 
@@ -117,36 +121,56 @@ export async function sweepStaleCalls({ organizationId = null, olderThanMinutes 
   }
 }
 
-/** تسجيل المكالمة في calls + transcripts + call_events + إشعارات الحجز. */
-async function createCallRecorder({ organizationId, agentId, identity, source }) {
+/**
+ * تسجيل المكالمة في calls + transcripts + call_events + إشعارات الحجز.
+ * إن مُرّر `callId` (سجل أنشأه Sites Worker قبل استدعاء وكيل LiveKit Cloud) يُستكمل نفس السجل بلا صف جديد.
+ */
+async function createCallRecorder({ organizationId, agentId, identity, source, callId: existingCallId = null }) {
   if (!organizationId) return null;
-  const now = new Date().toISOString();
   const sessionId = `lk_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
   try {
-    const { data, error } = await supabase
-      .from('calls')
-      .insert({
-        organization_id: organizationId,
-        agent_id: agentId || null,
-        provider_call_id: `lk_${Math.random().toString(36).slice(2, 10)}`,
-        session_id: sessionId,
-        caller_number: `WEB-${String(identity || 'visitor').slice(0, 18)}`,
-        destination_number: 'website-widget',
-        direction: 'inbound',
-        source,
-        status: 'active',
-        started_at: now,
-        answered_at: now,
-        session_state: { generation_id: 1, cancelled_generations: [], transport: 'livekit-webrtc' },
-      })
-      .select('id')
-      .single();
-    if (error || !data) {
-      console.error('[livekit-room] call log insert failed', error && error.message);
-      return null;
+    let callId = existingCallId || null;
+    let startedAt = Date.now();
+    if (callId) {
+      const { data, error } = await supabase
+        .from('calls')
+        .select('id, started_at')
+        .eq('id', callId)
+        .eq('organization_id', organizationId)
+        .maybeSingle();
+      if (error || !data) {
+        console.error('[livekit-room] existing call record not found', callId, error && error.message);
+        callId = null;
+      } else if (data.started_at) {
+        startedAt = Date.parse(data.started_at) || startedAt;
+      }
     }
-    const callId = data.id;
-    const startedAt = Date.now();
+    if (!callId) {
+      const now = new Date(startedAt).toISOString();
+      const { data, error } = await supabase
+        .from('calls')
+        .insert({
+          organization_id: organizationId,
+          agent_id: agentId || null,
+          provider_call_id: `lk_${Math.random().toString(36).slice(2, 10)}`,
+          session_id: sessionId,
+          caller_number: `WEB-${String(identity || 'visitor').slice(0, 18)}`,
+          destination_number: 'website-widget',
+          direction: 'inbound',
+          source,
+          status: 'active',
+          started_at: now,
+          answered_at: now,
+          session_state: { generation_id: 1, cancelled_generations: [], transport: 'livekit-webrtc' },
+        })
+        .select('id')
+        .single();
+      if (error || !data) {
+        console.error('[livekit-room] call log insert failed', error && error.message);
+        return null;
+      }
+      callId = data.id;
+    }
     let turns = 0;
     let sequence = 0;
     return {
@@ -240,7 +264,7 @@ async function createCallRecorder({ organizationId, agentId, identity, source })
  * يبدأ وكيل LiveKit على الغرفة (مرة واحدة). يعيد { started, already }.
  * `log` يفعّل تسجيل المكالمة في لوحة المكالمات (مسار الويدجت فقط).
  */
-export async function startAgent({ roomName, agentId, organizationId, identity = 'visitor', source = 'website_widget', log = false }) {
+export async function startAgent({ roomName, agentId, organizationId, identity = 'visitor', source = 'website_widget', log = false, callId = null }) {
   const cfg = livekitConfig();
   if (!cfg) throw new Error('LiveKit غير مهيّأ (LIVEKIT_URL/API_KEY/API_SECRET)');
   if (!roomName) throw new Error('roomName مطلوب');
@@ -250,11 +274,19 @@ export async function startAgent({ roomName, agentId, organizationId, identity =
     throw voiceRuntimeUnavailableError();
   }
 
-  // Sites Worker + وكيل LiveKit Cloud: يستدعي الوكيل المنشور؛ الحاوية نفسها
-  // تسجّل المكالمة والمقاطع في قاعدة البيانات عبر startAgent المحلي.
+  // Sites Worker + وكيل LiveKit Cloud: ينشئ سجل المكالمة أولاً كي يعرف الويدجت معرّفه
+  // فوراً (لبث النصوص)، ثم يستدعي الوكيل المنشور ويمرّر المعرّف في metadata؛
+  // الحاوية تكتب المقاطع والأحداث في نفس السجل عبر startAgent المحلي.
   if (process.env.ZION_WORKER === '1') {
-    const dispatch = await dispatchCloudAgent({ roomName, agentId, organizationId, identity, source: source || 'agent_test' });
-    return { started: true, already: false, roomName, dispatched: true, dispatchId: dispatch.id || null };
+    if (log) void sweepStaleCalls({ organizationId });
+    const recorder = log ? await createCallRecorder({ organizationId, agentId, identity, source, callId }) : null;
+    try {
+      const dispatch = await dispatchCloudAgent({ roomName, agentId, organizationId, identity, source: source || 'agent_test', callId: recorder ? recorder.callId : null });
+      return { started: true, already: false, roomName, dispatched: true, dispatchId: dispatch.id || null, callId: recorder ? recorder.callId : null };
+    } catch (e) {
+      if (recorder) { try { await recorder.end('dispatch_failed'); } catch { /* best effort */ } }
+      throw e;
+    }
   }
 
   if (agents.has(roomName)) return { started: false, already: true, roomName };
@@ -275,7 +307,7 @@ export async function startAgent({ roomName, agentId, organizationId, identity =
   }
 
   if (log) void sweepStaleCalls({ organizationId });
-  const recorder = log ? await createCallRecorder({ organizationId, agentId, identity, source }) : null;
+  const recorder = log ? await createCallRecorder({ organizationId, agentId, identity, source, callId }) : null;
 
   let resolveDone;
   const done = new Promise((resolve) => { resolveDone = resolve; });
@@ -337,10 +369,25 @@ export async function stopAgent(roomName) {
 }
 
 /** نص مكتوب من المتصفح → نفس دورة محادثة الوكيل الصوتية. */
-export function sendAgentText(roomName, text) {
-  const ag = agents.get(roomName);
+export async function sendAgentText(roomName, text) {
   const content = String(text || '').trim();
-  if (!ag || !content) return false;
+  if (!roomName || !content) return false;
+  // Sites Worker + وكيل سحابي: لا وكيل محلي في الخريطة، أرسل النص عبر قناة بيانات الغرفة
+  if (process.env.ZION_WORKER === '1') {
+    const cfg = livekitConfig();
+    if (!cfg) return false;
+    try {
+      const svc = new RoomServiceClient(livekitHost(), cfg.apiKey, cfg.apiSecret);
+      const payload = new TextEncoder().encode(JSON.stringify({ type: 'text', text: content }));
+      await svc.sendData(roomName, payload, DataPacket_Kind.RELIABLE, { topic: 'sawti.text' });
+      return true;
+    } catch (e) {
+      console.error('[livekit-room] cloud text send failed', e && e.message);
+      return false;
+    }
+  }
+  const ag = agents.get(roomName);
+  if (!ag) return false;
   void ag.processTurn(content);
   return true;
 }

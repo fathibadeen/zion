@@ -13,8 +13,10 @@
  *
  * Lifecycle: `startAgent` returns a `done` promise. It resolves after the agent
  * stops (caller left → idle timer, room disconnected, or stopAgent was called)
- * and the call record is closed. The entry then ends the LiveKit job with
- * `ctx.shutdown()` so the container is not kept (or billed) after the call.
+ * and the call record is closed. The entry registers a handler on `done` that
+ * ends the LiveKit job with `ctx.shutdown()`, then returns at once. The job
+ * stays open until the call ends, and a shutdown request from LiveKit runs the
+ * shutdown callback (stopAgent) without waiting for an entry timeout.
  */
 import { fileURLToPath } from 'node:url';
 import { defineAgent, ServerOptions, cli } from '@livekit/agents';
@@ -46,20 +48,22 @@ export default defineAgent({
           organizationId: meta.organizationId || null,
           identity: meta.identity || 'visitor',
           source: meta.source || 'agent_test',
+          callId: meta.callId || null,
           log: true,
         });
         // If LiveKit stops this job before the call ends, stop the agent and close the call record.
         ctx.addShutdownCallback(async () => { await stopAgent(roomName); });
-        if (!handle.already) await handle.done;
+        // When the call ends by itself, end the job after the call record is closed.
+        if (!handle.already) void handle.done.then(() => ctx.shutdown('call_ended'));
+        console.log('[zion-agent] job ready', JSON.stringify({ roomName }));
+        return;
       } catch (e) {
         console.error('[zion-agent] call failed', e && e.message);
       }
-      console.log('[zion-agent] job finished', JSON.stringify({ roomName }));
     } else {
       console.error('[zion-agent] job skipped: no roomName in metadata');
     }
-    // The call is over (or could not start). End the job now.
-    ctx.shutdown('call_ended');
+    ctx.shutdown('call_failed');
   },
 });
 

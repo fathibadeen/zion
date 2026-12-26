@@ -168,7 +168,7 @@ export default async function handler(req, res) {
       const text = String(body.text || '').trim().slice(0, 800);
       if (!text) return res.status(400).json({ error: 'لا يوجد نص' });
       await assertCallAllowed(orgId);
-      const ok = sendAgentText(roomName, text);
+      const ok = await sendAgentText(roomName, text);
       return res.status(ok ? 200 : 404).json({ ok, error: ok ? undefined : 'المكالمة غير نشطة' });
     }
 

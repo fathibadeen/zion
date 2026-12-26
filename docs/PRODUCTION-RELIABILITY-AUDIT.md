@@ -94,7 +94,7 @@
 
 ### 8) عودة LiveKit WebRTC عبر LiveKit Cloud — محدّث 2026-12-26
 
-الوكيل الصوتي صار منشوراً على LiveKit Cloud (agent `zion-voice`، المعرّف `CA_8qNxSjHQDjHG`، المنطقة `us-west`، النسخة `d4G4cqc2Ritw`، الحالة `Running`). Worker يستدعيه بـ`AgentDispatchClient.createDispatch` عبر `ZION_VOICE_AGENT_RUNTIME=cloud` (أُضيف السرّ في preview و production)، والحاوية (`livekit-cloud-agent/worker.mjs` + `Dockerfile`) تشغّل نفس خط أنابيب ZION وتسجّل المكالمة والمقاطع في Supabase. صفحة اختبار الوكيل عادت تعرض «LiveKit WebRTC (افتراضي)» كأول تبويب، مع بقاء «مكالمة صوتية مباشرة» و«محادثة نصية».
+الوكيل الصوتي صار منشوراً على LiveKit Cloud (agent `zion-voice`، المعرّف `CA_8qNxSjHQDjHG`، المنطقة `us-west`، النسخة `rTBe6k7UgQHJ`، الحالة `Running`). Worker يستدعيه بـ`AgentDispatchClient.createDispatch` عبر `ZION_VOICE_AGENT_RUNTIME=cloud` (أُضيف السرّ في preview و production)، والحاوية (`livekit-cloud-agent/worker.mjs` + `Dockerfile`) تشغّل نفس خط أنابيب ZION وتسجّل المكالمة والمقاطع في Supabase. صفحة اختبار الوكيل عادت تعرض «LiveKit WebRTC (افتراضي)» كأول تبويب، مع بقاء «مكالمة صوتية مباشرة» و«محادثة نصية».
 
 اختبار حقيقي بمكالمة WebRTC كاملة عبر `@livekit/rtc-node` (`scripts/audit-livekit-cloud.mjs`) بصوت عربي حقيقي:
 - `POST /api/livekit/agent` → 200 `started: true`.
